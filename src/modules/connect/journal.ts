@@ -36,7 +36,8 @@ export function singleExecutor<T>(key: string, work: () => Promise<T>) {
 }
 
 export async function executorId() {
-  return singleExecutor("device", async () => {
+  if (!navigator.locks) throw new Error("重複防止に必要な端末機能がありません。");
+  return navigator.locks.request("bridge-connect-v2:device", async () => {
     const id = await connectStore<string>("executor");
     if (id) return id;
     const created = crypto.randomUUID();

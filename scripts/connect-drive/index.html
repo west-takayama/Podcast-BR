@@ -11,8 +11,22 @@ button,input{max-width:100%;font:inherit} pre{white-space:pre-wrap;overflow-wrap
 <h1>CONNECT Drive</h1>
 <p>端末IDを本部に伝え、承認済みの指示をGoogle Driveから選びます。</p>
 <output id="executor"></output>
+<details id="google-settings">
+  <summary>Google接続設定</summary>
+  <p>同じSafariで保存済みの設定は自動で読み込みます。</p>
+  <fieldset id="settings-fields">
+  <label>OAuthクライアントID <input id="clientId" autocapitalize="none" autocomplete="off" spellcheck="false"></label>
+  <label>Google Cloudプロジェクト番号 <input id="project" inputmode="numeric" autocomplete="off"></label>
+  <label>Picker用ブラウザ制限キー <input id="pickerKey" type="password" autocomplete="off"></label>
+  <button id="save-config" type="button">設定を保存</button>
+  <button id="session-config" type="button" hidden>保存せずこの画面だけで使う</button>
+  <p id="config-status" role="status"></p>
+  </fieldset>
+</details>
+<p id="connect-reason" role="status"></p>
 <fieldset id="actions">
   <button id="connect" type="button" disabled>Googleに接続</button>
+  <button id="retry-libraries" type="button" hidden>読み込みを再試行</button>
   <button id="folder" type="button" disabled>CONNECTフォルダを指定</button>
   <button id="instruction" type="button" disabled>指示を選ぶ</button>
   <pre id="summary"></pre>

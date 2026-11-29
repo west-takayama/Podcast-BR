@@ -14,9 +14,9 @@ function useConnectionState(openSettings: () => void) {
   }, [connection]);
 
   const applyConfig = (next?: DriveConfig) => {
+    writeDriveConfig(next);
     setConnection(undefined);
     setConfig(next ?? emptyDriveConfig);
-    writeDriveConfig(next);
   };
   const invalidate = (token: string) => setConnection(current => current?.token === token ? undefined : current);
   const configured = validDriveConfig(config);
