@@ -1,3 +1,6 @@
+import { BudgetNotice } from "./modules/budget/BudgetNotice";
+import { restoreProductionSession, saveProductionSource, selectOriginal, type ProductionSession } from "./core/productionSession";
+import { createProductionAsset } from "./core/productionAsset";
 import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import {
   generateEpisodeMeta,
@@ -49,9 +52,15 @@ import { DriveConnectionProvider } from "./components/DriveConnection";
 // キャッシュから出しているときでも、この時間は毎回かかる。
 // 最初に要るのは「音声を選ぶ」ところだけで、残りは押されてからで間に合う。
 const ResultView = lazy(() => import("./components/ResultView"));
+const AudioPanel = lazy(() => import("./modules/audio/AudioPanel"));
 const HistoryPanel = lazy(() => import("./components/HistoryPanel"));
 const InsightsPanel = lazy(() => import("./components/InsightsPanel"));
 const ShortsPanel = lazy(() => import("./components/ShortsPanel"));
+const PodcastPanel = lazy(() => import("./modules/publisher/podcast/PodcastPanel"));
+const PublisherPanel = lazy(() => import("./modules/publisher/PublisherPanel"));
+const FeaturePanel = lazy(() => import("./modules/video/FeaturePanel"));
+const BudgetPanel = lazy(() => import("./modules/budget/BudgetPanel"));
+const AnalyticsPanel = lazy(() => import("./modules/analytics/AnalyticsPanel"));
 const TrackPicker = lazy(() => import("./components/TrackPicker"));
 
 /** 読み込み中の置き場所。一瞬で終わるので、飛び跳ねない高さだけ確保する。 */
@@ -59,12 +68,41 @@ function Loading() {
   return <div className="card muted">読み込み中…</div>;
 }
 
-type Tab = "create" | "legacy" | "next" | "history" | "settings";
+type Tab = "audio" | "create" | "legacy" | "next" | "history" | "settings" | "budget" | "publisher" | "podcast" | "analytics" | "feature";
 type Phase = "idle" | "running" | "done";
 
 export type { AudioReport };
 
 export default function App() {
+  const [production, setProduction] = useState<ProductionSession>();
+  const productionRef = useRef<ProductionSession>();
+  const [productionError, setProductionError] = useState("");
+  const sourceWrites = useRef(Promise.resolve());
+  useEffect(() => {
+    let active = true;
+    void restoreProductionSession().then(saved => {
+      if (active && !productionRef.current && saved) {
+        productionRef.current = saved;
+        setProduction(saved);
+      }
+    }).catch(() => { if (active) setProductionError("端末に保存した制作を読み出せませんでした。"); });
+    return () => { active = false; };
+  }, []);
+
+  const changeProductionSource = (file: File, role: "original" | "edited") => {
+    const current = productionRef.current;
+    const next = role === "original" ? selectOriginal(current, file)
+      : { ...current, id: current?.id ?? crypto.randomUUID(), edited: createProductionAsset(file) };
+    if (next !== current) {
+      productionRef.current = next;
+      setProduction(next);
+      setProductionError("");
+      sourceWrites.current = sourceWrites.current.then(() => saveProductionSource(next, role)).catch(() => {
+        setProductionError("素材を端末に保存できませんでした。この画面が開いている間は制作を続けられます。");
+      });
+    }
+    return { session: next, saved: sourceWrites.current };
+  };
   const [settings, setSettings] = useState<Settings>(loadSettings);
   const [driveSetupShortcut, setDriveSetupShortcut] = useState(false);
   const [settingsReturnTab, setSettingsReturnTab] = useState<Tab>("create");
@@ -106,6 +144,7 @@ export default function App() {
   // 生成が失敗しても変換をやり直さずに済むよう、変換結果を保持しておく。
   // 60分の回では変換だけで数分かかるため、レート制限のたびに捨てるのは損が大きい。
   const convertedRef = useRef<{
+    episodeId: string;
     mp3: ArrayBuffer;
     originalAudio?: Blob;
     aiMp3: ArrayBuffer;
@@ -346,7 +385,7 @@ export default function App() {
         if (prev) URL.revokeObjectURL(prev);
         return URL.createObjectURL(blob);
       });
-      if (episodeId) await updateEpisode(episodeId, { audio: blob });
+      if (episodeId) await updateEpisode(episodeId, { audio: blob }, true);
     } catch {
       // 付け直しに失敗しても、元の MP3 はそのまま使える
     } finally {
@@ -377,6 +416,7 @@ export default function App() {
       const controller = new AbortController();
       abortRef.current = controller;
       const raw = await generateEpisodeMeta({
+        episodeId,
         apiKey: settings.apiKey,
         model: settings.model,
         audio: uploaded!,
@@ -417,6 +457,7 @@ export default function App() {
       const controller = new AbortController();
       abortRef.current = controller;
       const segments = await generateTranscript({
+        episodeId,
         apiKey: settings.apiKey,
         model: settings.model,
         audio: uploaded!,
@@ -425,9 +466,11 @@ export default function App() {
         onModelChanged: (m) => setSettings((s) => ({ ...s, model: m })),
         signal: controller.signal,
       });
-      abortRef.current = null;
+      controller.signal.throwIfAborted();
+      if (episodeId) await updateEpisode(episodeId, { transcript: segments });
+      controller.signal.throwIfAborted();
+      if (abortRef.current === controller) abortRef.current = null;
       setTranscript(segments);
-      if (episodeId) updateEpisode(episodeId, { transcript: segments });
     } catch (err) {
       if (!(err instanceof DOMException && err.name === "AbortError")) {
         setError(noteError("書き起こし", err, settings.model));
@@ -442,10 +485,7 @@ export default function App() {
     id: string,
     patch: Partial<EpisodeMeta>,
   ): Promise<void> => {
-    const all = await listEpisodes();
-    const target = all.find((r) => r.id === id);
-    if (!target) return;
-    await updateEpisode(id, { meta: { ...target.meta, ...patch } });
+    await updateEpisode(id, current => ({ meta: { ...current.meta, ...patch } }));
   };
 
   /** 編集した本文を履歴に残す。投稿前の手直しを次回以降も参照できるようにする。 */
@@ -540,7 +580,9 @@ export default function App() {
       workerRef.current?.terminate();
       workerRef.current = null;
 
+      const id = crypto.randomUUID();
       convertedRef.current = {
+        episodeId: id,
         originalAudio: original ? file : undefined,
         mp3: original ? new ArrayBuffer(0) : result.mp3,
         aiMp3: result.aiMp3,
@@ -575,6 +617,7 @@ export default function App() {
       // 端末に置いておく。60分の回では変換だけで数分かかる。
       const outName = original ? file.name : file.name.replace(/\.[a-z0-9]+$/i, "") + ".mp3";
       const record = {
+        episodeId: id,
         createdAt: Date.now(),
         fileName: file.name,
         outputName: outName,
@@ -616,7 +659,9 @@ export default function App() {
       const controller = new AbortController();
       abortRef.current = controller;
       let uploadedAudio: UploadedAudio | null = already;
+      const id = converted.episodeId;
       const raw = await generateEpisodeMeta({
+        episodeId: id,
         apiKey: settings.apiKey,
         model: settings.model,
         mp3: converted.aiMp3,
@@ -682,7 +727,6 @@ export default function App() {
       setPhase("done");
       window.scrollTo({ top: 0 });
 
-      const id = crypto.randomUUID();
       setEpisodeId(id);
       // 履歴保存の失敗(容量不足など)で結果表示まで巻き添えにしない
       saveEpisode({
@@ -758,7 +802,10 @@ export default function App() {
     void wakeLockRef.current.start();
 
     try {
+      const id = saved.episodeId ?? crypto.randomUUID();
+      if (!saved.episodeId) await patchPending({ episodeId: id }).catch(() => {});
       convertedRef.current = {
+        episodeId: id,
         mp3: saved.originalAudio ? new ArrayBuffer(0) : await saved.mp3.arrayBuffer(),
         originalAudio: saved.originalAudio ? saved.mp3 : undefined,
         aiMp3: await saved.aiMp3.arrayBuffer(),
@@ -796,8 +843,9 @@ export default function App() {
   return (
     <DriveConnectionProvider openSettings={() => openSettings(true)}>
       <header>
-        <h1>🎙️ AI STUDIO 2.4.1</h1>
+        <h1>🎙️ AI STUDIO 3.0</h1>
         <nav className="tabs">
+          <button className={tab === "audio" ? "active" : ""} onClick={() => setTab("audio")}>音声</button>
           <button className={tab === "create" || tab === "legacy" ? "active" : ""} onClick={() => setTab("create")}>
             作成
           </button>
@@ -807,11 +855,18 @@ export default function App() {
           <button className={tab === "history" ? "active" : ""} onClick={() => setTab("history")}>
             履歴
           </button>
+          <button className={tab === "podcast" ? "active" : ""} onClick={() => setTab("podcast")}>本編配信</button>
+          <button className={tab === "feature" ? "active" : ""} onClick={() => setTab("feature")}>YouTube本編</button>
+          <button className={tab === "publisher" ? "active" : ""} onClick={() => setTab("publisher")}>投稿</button>
+          <button className={tab === "budget" ? "active" : ""} onClick={() => setTab("budget")}>予算</button>
+          <button className={tab === "analytics" ? "active" : ""} onClick={() => setTab("analytics")}>経営分析</button>
           <button className={tab === "settings" ? "active" : ""} onClick={() => openSettings()}>
             設定
           </button>
         </nav>
       </header>
+
+      {tab !== "budget" && <BudgetNotice open={() => setTab("budget")} />}
 
       {applyUpdate && (
         <div className="update">
@@ -859,6 +914,11 @@ export default function App() {
       )}
 
       <Suspense fallback={<Loading />}>
+      {tab === "budget" && <BudgetPanel />}
+      {tab === "analytics" && <AnalyticsPanel apiKey={settings.apiKey} model={settings.model} />}
+      {tab === "publisher" && <PublisherPanel />}
+      {tab === "feature" && <FeaturePanel key={production?.id} session={production} openAudio={() => setTab("audio")} />}
+      {tab === "podcast" && <PodcastPanel session={production} openAudio={() => setTab("audio")} />}
       {tab === "settings" && (
         <>
           <DriveSettings focusHeading={driveSetupShortcut} />
@@ -866,8 +926,17 @@ export default function App() {
         </>
       )}
 
+      {productionError && (tab === "audio" || tab === "create") && <p role="status">{productionError}</p>}
+
+      {tab === "audio" && <AudioPanel original={production?.original} edited={production?.edited}
+        onImport={file => changeProductionSource(file, "edited")}
+        onCreate={() => setTab("create")} />}
+
       {(tab === "create" || studioVisited) && <div hidden={tab !== "create"}>
         <ShortsPanel
+          production={production}
+          openFeature={() => setTab("feature")}
+          onProductionFile={file => changeProductionSource(file, "original")}
           settings={settings}
           previousTitles={previousTitles}
           onModelChanged={(m) => setSettings((prev) => ({ ...prev, model: m }))}

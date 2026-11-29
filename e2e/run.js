@@ -15,6 +15,10 @@ const PORT = process.env.E2E_PORT || "4218";
 
 /** 速い順に並べる。落ちたときに早く分かるように。 */
 const ALL = [
+  "audio-entry",
+  "publisher",
+  "analytics",
+  "archived-publication",
   "unified-production",
   "shorts-batch",
   "shared-shorts-paths",
@@ -110,6 +114,7 @@ function hasPlaywright() {
       out.split("\n").reverse().find((l) => /^(OK|FAIL|見つかったもの|磨きどころ|速い回線)/.test(l)) ??
       "(結果が読めません)";
     console.log(line.slice(0, 110));
+    for (const measurement of out.split("\n").filter(line => line.startsWith("MOCK "))) console.log(`    ${measurement}`);
     if (r.status !== 0) {
       failed.push(name);
       console.log(out.split("\n").filter((l) => l.trim()).slice(-12).map((l) => `    ${l}`).join("\n"));

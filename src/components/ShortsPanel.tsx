@@ -1,3 +1,10 @@
+import Selection, { useFeature } from "../modules/video/Selection";
+import { getFeature } from "../modules/video/store";
+import { qualityClips, withParentTitle, type ShortParent } from "../modules/video/feature";
+import { originalKey, readProductionCheckpoint, saveProductionCheckpoint, type ProductionSession } from "../core/productionSession";
+import { findClips, generateSpotifyCopy, type EpisodeAnalysis } from "../modules/editorial/analysis";
+import { captionRangeKey, sourceClipRange, type ShortVideo } from "../modules/shorts/checkpoint";
+import { checkGeminiBudget, recordGeminiCache } from "../adapters/geminiObservability";
 import type { SplitCaptionDraft } from "../lib/captionResponse";
 import DriveSavePanel from "./DriveSavePanel";
 import { readEpisodeDraft, saveEpisodeDraft } from "../lib/video/episodeCaptionCache";
@@ -7,7 +14,7 @@ import SpeakerAssignments from "./SpeakerAssignments";
 import { alignCues, formatCueTime, type CaptionCue, type SpeechSpan } from "../lib/video/captionAlignment";
 import { addSpeaker, displayCues, swapSpeakerNames, type Speaker } from "../lib/video/speakers";
 import CopyButton from "./CopyButton";
-import { listEpisodes, saveEpisode } from "../lib/history";
+import { getEpisode, listEpisodes, saveEpisode } from "../lib/history";
 import { withDeadline } from "../lib/deadline";
 import { measureStage } from "../lib/timing";
 import { ShortsAudioCache } from "../lib/shortsCache";
@@ -15,8 +22,6 @@ import ClipDetails from "./ClipDetails";
 import { useEffect, useRef, useState } from "react";
 import { noteError } from "../lib/errorLog";
 import {
-  findClips,
-  generateSpotifyCopy,
   type EpisodeMeta,
   type UploadedAudio,
   type TranscriptSegment,
@@ -26,7 +31,6 @@ import {
   uploadEpisodeAudio,
   type Clip,
 } from "../lib/gemini";
-import { parseTimestamp } from "../lib/id3";
 import type { Settings } from "../lib/settings";
 import type { ClipCapability, CoverCandidate } from "../lib/video/clip";
 
@@ -34,6 +38,9 @@ import type { ClipCapability, CoverCandidate } from "../lib/video/clip";
 const loadClipLib = () => import("../lib/video/clip");
 
 interface Props {
+  production?: ProductionSession;
+  openFeature?: () => void;
+  onProductionFile?: (file: File) => { session: ProductionSession; saved: Promise<void> };
   settings: Settings;
   previousTitles: string[];
   onModelChanged: (model: string) => void;
@@ -42,6 +49,8 @@ interface Props {
     clips: Clip[];
     durationSec: number;
     episodeId?: string;
+    featureEpisodeId?: string;
+    sourceRevision?: string;
     hasVideo: boolean;
     transcript?: TranscriptSegment[] | null;
     uploaded?: UploadedAudio | null;
@@ -58,17 +67,7 @@ interface Nudge {
   end: number;
 }
 
-interface Result {
-  blob: Blob;
-  url: string;
-  filename: string;
-  title: string;
-  post: string;
-  description: string;
-  hashtags: string[];
-  startMs: number;
-  endMs: number;
-}
+type Result = ShortVideo & { url: string };
 
 interface BatchProgress {
   position: number;
@@ -96,7 +95,7 @@ const fmt = (sec: number) =>
  * 音声だけを Gemini に聴かせて面白い区間を選ばせ、映像はその区間を
  * 端末内で切り出す。動画そのものはどこにも送らない。
  */
-export default function ShortsPanel({ settings, previousTitles, onModelChanged, existing }: Props) {
+export default function ShortsPanel({ settings, previousTitles, onModelChanged, existing, production, onProductionFile, openFeature }: Props) {
   const [phase, setPhase] = useState<Phase>(existing ? "ready" : "idle");
   const [status, setStatus] = useState("");
   const [progress, setProgress] = useState(0);
@@ -109,11 +108,16 @@ export default function ShortsPanel({ settings, previousTitles, onModelChanged, 
   const [spotifyBusy, setSpotifyBusy] = useState(false);
   const [spotifyError, setSpotifyError] = useState("");
   const spotifyRef = useRef<AbortController | null>(null);
-  const analysisRef = useRef<{ file: File; audio: UploadedAudio; facts: string[]; clips: Clip[]; durationSec: number } | null>(null);
+  const analysisRef = useRef<(EpisodeAnalysis & { file: File }) | null>(null);
+  const [sessionId, setSessionId] = useState<string>();
+  const [checkpointError, setCheckpointError] = useState(false);
+  const [resuming, setResuming] = useState(false);
+  const sourceSaved = useRef(Promise.resolve());
+  const checkpointWrites = useRef(Promise.resolve());
   const [fileInfo, setFileInfo] = useState(existing?.file.name ?? "");
   const [clips, setClips] = useState<Clip[]>(existing?.clips ?? []);
   const [selected, setSelected] = useState(0);
-  const [checked, setChecked] = useState<number[]>(existing?.clips.map((_, i) => i) ?? []);
+  const [checked, setChecked] = useState<number[]>([]);
   const [batch, setBatch] = useState<BatchProgress | null>(null);
   const [batchSummary, setBatchSummary] = useState("");
   const [failures, setFailures] = useState<Partial<Record<number, string>>>({});
@@ -124,8 +128,13 @@ export default function ShortsPanel({ settings, previousTitles, onModelChanged, 
   const [speakers, setSpeakers] = useState<Speaker[]>([]);
   const [speakerLinks, setSpeakerLinks] = useState<Record<number, Record<string, string>>>({});
   const captionActivity = useRef(new Map<string, SpeechSpan[]>());
+  const anonymousId = useRef(crypto.randomUUID());
   const newEpisodeId = useRef<string>();
+  const feature = useFeature(existing ? existing.featureEpisodeId ?? existing.episodeId ?? anonymousId.current : sessionId ?? newEpisodeId.current);
+  const canGenerate = !!(feature?.selected && feature.number && feature.title);
   const splitDrafts = useRef(new Map<string, SplitCaptionDraft>());
+  const captionOrigins = useRef(new Map<number, string>());
+  const sourceRevisionRef = useRef<string>();
   const rangeDrafts = useRef(new Map<string, CaptionCue[]>());
   const [results, setResults] = useState<Record<number, Result>>({});
   const [frames, setFrames] = useState<Record<number, CoverCandidate[]>>({});
@@ -146,6 +155,24 @@ export default function ShortsPanel({ settings, previousTitles, onModelChanged, 
   const urlsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
+    const analysis = analysisRef.current;
+    const original = production?.original;
+    if (!sessionId || production?.id !== sessionId || !original || analysis?.file !== original.file || clips !== analysis.clips) return;
+    const { facts, durationSec } = analysis;
+    const checkpoint = {
+      revision: original.id,
+      analysis: { facts, clips, durationSec, copy: spotify ?? undefined },
+      shorts: {
+        nudges, captions, ranges: [...rangeDrafts.current], speakers, speakerLinks, withCaptions, resolution,
+        videos: Object.fromEntries(Object.entries(results).map(([i, { url: _url, ...result }]) => [i, result])),
+      },
+    };
+    checkpointWrites.current = checkpointWrites.current
+      .then(() => saveProductionCheckpoint(sessionId, checkpoint))
+      .then(() => setCheckpointError(false), () => setCheckpointError(true));
+  }, [production?.id, production?.original, sessionId, clips, spotify, nudges, captions, speakers, speakerLinks, withCaptions, resolution, results]);
+
+  useEffect(() => {
     loadClipLib()
       .then((m) => m.detectCapability())
       .then(setCap)
@@ -164,17 +191,12 @@ export default function ShortsPanel({ settings, previousTitles, onModelChanged, 
 
   const nudgeOf = (i: number) => nudges[i] ?? ZERO;
 
-  const sourceDuration = () => existing?.durationSec ?? sourceAudioRef.current?.durationSec;
+  const sourceDuration = () => existing?.durationSec ?? sourceAudioRef.current?.durationSec ?? analysisRef.current?.durationSec;
 
   const rangeOf = (i: number) => {
     const c = clips[i];
     if (!c) return { startSec: 0, endSec: 0 };
-    const n = nudgeOf(i);
-    const rawStart = (parseTimestamp(c.start) ?? 0) / 1000;
-    const rawEnd = (parseTimestamp(c.end) ?? (rawStart + 45) * 1000) / 1000;
-    const limit = sourceDuration() ?? rawEnd;
-    const startSec = Math.min(Math.max(0, limit - 5), Math.max(0, rawStart + n.start));
-    return { startSec, endSec: Math.min(limit, startSec + 90, Math.max(startSec + 5, rawEnd + n.end)) };
+    return sourceClipRange(c, nudgeOf(i), sourceDuration());
   };
 
   /** その候補の書き出し済み動画を捨てる。範囲や字幕を変えたら作り直しになるため。 */
@@ -299,31 +321,43 @@ export default function ShortsPanel({ settings, previousTitles, onModelChanged, 
     setSpotifyBusy(true);
     setSpotifyError("");
     try {
-      const recent = await listEpisodes().then(rows => rows.slice(0, 8).map(row => row.chosenTitle || row.meta.titles[0]).filter(Boolean)).catch(() => previousTitles);
+      const recent = await listEpisodes().then(rows => rows.filter(row => row.id !== newEpisodeId.current).slice(0, 8).map(row => row.chosenTitle || row.meta.titles[0]).filter(Boolean)).catch(() => previousTitles);
       controller.signal.throwIfAborted();
+      const episodeId = newEpisodeId.current;
+      await checkGeminiBudget("spotify", model, !analysis.facts.length);
+      let audio = analysis.audio;
+      if (!analysis.facts.length && !isAudioUsable(audio)) {
+        const prepared = sourceAudioRef.current ?? await extractAudio(analysis.file, controller.signal);
+        sourceAudioRef.current = prepared;
+        audio = await sourceCacheRef.current.get("source", settings.apiKey, async () => prepared.mp3,
+          bytes => uploadEpisodeAudio(settings.apiKey, bytes, () => {}, undefined, controller.signal, undefined, episodeId));
+      }
       const copy = await generateSpotifyCopy({
+        episodeId,
         apiKey: settings.apiKey,
         model,
         facts: analysis.facts,
-        audio: analysis.audio,
+        audio,
         config: settings.prompt,
         previousTitles: recent,
         onModelChanged,
         signal: controller.signal,
       });
       controller.signal.throwIfAborted();
-      const id = crypto.randomUUID();
+      const id = newEpisodeId.current ?? crypto.randomUUID();
+      await sourceSaved.current;
+      controller.signal.throwIfAborted();
       await saveEpisode({
         id, createdAt: Date.now(), fileName: analysis.file.name,
         durationSec: analysis.durationSec, removedSec: 0, chosenTitle: copy.titles[0],
-        audio: analysis.file, originalAudio: true, uploaded: analysis.audio,
+        audio: analysis.file, originalAudio: true, sourceRevision: sourceRevisionRef.current, uploaded: audio,
         meta: { ...copy, clips: analysis.clips, showNotes: "", chapters: [], hashtags: [], transcriptSummary: "", keywords: [] },
-      }).catch(() => {
+      }, newEpisodeId.current ? originalKey(id) : undefined).catch(() => {
         if (!controller.signal.aborted) setSpotifyError("文章を表示しました。履歴に保存できなかったため、コピーして控えてください。");
       });
       if (!controller.signal.aborted) {
         newEpisodeId.current = id;
-        for (const [range, cues] of rangeDrafts.current) saveEpisodeDraft(id, range, cues);
+        for (const [range, cues] of rangeDrafts.current) saveEpisodeDraft(id, sourceRevisionRef.current ?? id, range, cues);
         setSpotify(copy);
       }
     } catch (e) {
@@ -337,6 +371,8 @@ export default function ShortsPanel({ settings, previousTitles, onModelChanged, 
   };
 
   const handleFile = async (file: File) => {
+    const registered = onProductionFile?.(file);
+    sourceSaved.current = registered?.saved ?? Promise.resolve();
     if (!settings.apiKey) {
       setError("先に設定画面で Gemini API キーを入力してください");
       return;
@@ -363,7 +399,10 @@ export default function ShortsPanel({ settings, previousTitles, onModelChanged, 
     captionActivity.current.clear();
     rangeDrafts.current.clear();
     splitDrafts.current.clear();
-    newEpisodeId.current = undefined;
+    newEpisodeId.current = registered?.session.id;
+    sourceRevisionRef.current = registered?.session.original?.id;
+    captionOrigins.current.clear();
+    setSessionId(registered?.session.id);
     for (const u of urlsRef.current) URL.revokeObjectURL(u);
     urlsRef.current.clear();
     setResults({});
@@ -377,6 +416,59 @@ export default function ShortsPanel({ settings, previousTitles, onModelChanged, 
     setVideoUnusable(false);
 
     await findCandidates();
+  };
+
+  const resumeProduction = async () => {
+    const original = production?.original;
+    if (!production || !original || resuming) return;
+    setResuming(true);
+    try {
+      const checkpoint = await readProductionCheckpoint(production.id, original.id);
+      const analysis = checkpoint?.analysis;
+      if (!analysis) {
+        if (settings.apiKey) await handleFile(original.file);
+        else setError("候補生成には設定でGemini APIキーを登録してください。");
+        return;
+      }
+      const { inspectVideo } = await loadClipLib();
+      const { hasVideo: video, decodable } = await inspectVideo(original.file);
+      setHasVideo(decodable);
+      setVideoUnusable(video && !decodable);
+      fileRef.current = original.file;
+      analysisRef.current = { ...analysis, file: original.file };
+      newEpisodeId.current = production.id;
+      sourceRevisionRef.current = original.id;
+      captionOrigins.current.clear();
+      setSessionId(production.id);
+      setFileInfo(original.file.name);
+      setClips(analysis.clips);
+      setChecked(analysis.clips.flatMap((clip, index) => qualityClips([clip]).length ? [index] : []));
+      setSpotify(analysis.copy ?? null);
+      setError("");
+      if (checkpoint.shorts) {
+        const saved = checkpoint.shorts;
+        setNudges(saved.nudges);
+        setCaptions(saved.captions);
+        setSpeakers(saved.speakers);
+        setSpeakerLinks(saved.speakerLinks);
+        setWithCaptions(saved.withCaptions);
+        setResolution(saved.resolution);
+        rangeDrafts.current = new Map(saved.ranges);
+        for (const [range, cues] of saved.ranges) saveEpisodeDraft(production.id, original.id, range, cues);
+        setResults(Object.fromEntries(Object.entries(saved.videos).map(([i, result]) => {
+          const url = URL.createObjectURL(result.blob);
+          urlsRef.current.add(url);
+          return [i, { ...result, url }];
+        })));
+      }
+      recordGeminiCache("analysis", production.id);
+      if (analysis.copy) recordGeminiCache("spotify", production.id);
+      setPhase("ready");
+    } catch {
+      setError("端末に保存した制作を再開できませんでした。原音を選び直せます。");
+    } finally {
+      setResuming(false);
+    }
   };
 
   const findCandidates = async () => {
@@ -397,6 +489,8 @@ export default function ShortsPanel({ settings, previousTitles, onModelChanged, 
       setHasVideo(decodable);
       setVideoUnusable(video && !decodable);
 
+      const episodeId = existing?.episodeId ?? newEpisodeId.current;
+      await checkGeminiBudget("analysis", settings.model, true);
       const reusable = existing?.uploaded;
       if (!isAudioUsable(reusable) && !sourceAudioRef.current) {
         sourceAudioRef.current = await measureStage("conversion", () => extractAudio(file, controller.signal));
@@ -408,11 +502,12 @@ export default function ShortsPanel({ settings, previousTitles, onModelChanged, 
       setProgress(0);
       const audio = isAudioUsable(reusable) ? reusable! : await sourceCacheRef.current.get("source", settings.apiKey,
         async () => mp3!,
-        bytes => uploadEpisodeAudio(settings.apiKey, bytes, setStatus, setProgress, controller.signal));
+        bytes => uploadEpisodeAudio(settings.apiKey, bytes, setStatus, setProgress, controller.signal, undefined, episodeId));
       controller.signal.throwIfAborted();
       let facts: string[] = [];
       let model = settings.model;
       const found = await findClips({
+        episodeId,
         audio,
         apiKey: settings.apiKey,
         model: settings.model,
@@ -428,7 +523,7 @@ export default function ShortsPanel({ settings, previousTitles, onModelChanged, 
       analysisRef.current = { file, audio, facts, clips: found, durationSec };
       setClips(found);
       existing?.onClipsFound?.(found);
-      setChecked(found.map((_, i) => i));
+      setChecked(found.flatMap((clip, index) => qualityClips([clip]).length ? [index] : []));
       setPhase("ready");
       setStatus("");
       if (!existing) void makeSpotify(model);
@@ -441,45 +536,83 @@ export default function ShortsPanel({ settings, previousTitles, onModelChanged, 
     }
   };
 
-  /**
-   * その候補の字幕を作る。
-   *
-   * 「この区間の音声」だけを切り出して渡す。全編を聴かせて「12:34 から」と
-   * 頼むと AI はファイルの頭から数えることになり、後ろの回ほど時刻がずれる。
-   */
+  const historyCaptionPlan = async (startSec: number, endSec: number, signal: AbortSignal) => {
+    const id = existing?.episodeId;
+    const row = id ? await getEpisode(id) : undefined;
+    signal.throwIfAborted();
+    if (row && row.sourceRevision !== existing?.sourceRevision) {
+      throw new Error("履歴の素材が更新されました。履歴を開き直してからお試しください。");
+    }
+    const transcript = row ? row.transcript : existing?.transcript;
+    const archived = archivedCaptionCues(transcript, startSec, endSec, sourceDuration() ?? endSec);
+    const origin = archived
+      ? JSON.stringify(["full", row?.transcriptRevision ?? archived])
+      : "range";
+    return { archived, origin };
+  };
+
+  /** Full transcripts and range captions are separate; cache hits cannot override history. */
   const buildCaptions = async (i: number, signal: AbortSignal): Promise<CaptionCue[]> => {
-    const draft = captions[i];
-    if (draft) return draft;
     const file = fileRef.current!;
     const { startSec, endSec } = rangeOf(i);
     const durationMs = Math.round((endSec - startSec) * 1000);
-    const rangeKey = JSON.stringify([startSec, endSec]);
-    const cached = rangeDrafts.current.get(rangeKey);
-    if (cached) {
-      // Local edits and speaker assignments remain scoped to each candidate.
-      setCaptions(prev => ({ ...prev, [i]: cached }));
-      return cached;
+    const rangeKey = captionRangeKey(startSec, endSec);
+    const { archived, origin } = existing ? await historyCaptionPlan(startSec, endSec, signal) : { archived: null, origin: "range" };
+    const draft = captions[i];
+    if (draft && (!existing || captionOrigins.current.get(i) === origin)) {
+      recordGeminiCache("captions", existing?.episodeId ?? newEpisodeId.current);
+      return draft;
     }
-    const { prepareCaptionAudio, captionActivityForRange } = await loadClipLib();
-    const archived = archivedCaptionCues(existing?.transcript, startSec, endSec, sourceDuration() ?? endSec);
+    const commit = (cues: CaptionCue[]) => {
+      signal.throwIfAborted();
+      if (fileRef.current !== file) throw new DOMException("Source changed", "AbortError");
+      const previous = captionOrigins.current.get(i);
+      if (previous && previous !== origin) {
+        setSpeakerLinks(links => ({ ...links, [i]: {} }));
+        dropResult(i);
+      }
+      captionOrigins.current.set(i, origin);
+      setCaptions(prev => ({ ...prev, [i]: cues }));
+      return cues;
+    };
+    const verifyHistory = async () => {
+      if (!existing) return;
+      const latest = await historyCaptionPlan(startSec, endSec, signal);
+      if (latest.origin !== origin) throw new Error("履歴の字幕が更新されました。もう一度お試しください。");
+    };
     if (archived) {
+      recordGeminiCache("captions", existing?.episodeId ?? newEpisodeId.current);
+      const { captionActivityForRange } = await loadClipLib();
       setStatus("保存済み字幕を音声に合わせています…");
       const activity = await measureStage("caption-audio-decode", () => captionActivityForRange(file, startSec, endSec, signal));
       signal.throwIfAborted();
       const aligned = await measureStage("caption-alignment", async () => alignCues(archived, activity, durationMs));
-      rangeDrafts.current.set(rangeKey, aligned);
-      if (rangeDrafts.current.size > 4) rangeDrafts.current.delete(rangeDrafts.current.keys().next().value!);
-      setCaptions(prev => ({ ...prev, [i]: aligned }));
-      return aligned;
+      await verifyHistory();
+      return commit(aligned);
     }
     const episodeId = existing?.episodeId ?? newEpisodeId.current;
-    const sharedDraft = episodeId ? readEpisodeDraft(episodeId, rangeKey) : undefined;
-    if (sharedDraft) {
-      setCaptions(prev => ({ ...prev, [i]: sharedDraft }));
-      return sharedDraft;
+    const sourceId = existing?.sourceRevision ?? sourceRevisionRef.current ?? episodeId;
+    const cached = rangeDrafts.current.get(rangeKey)
+      ?? (episodeId && sourceId ? readEpisodeDraft(episodeId, sourceId, rangeKey) : undefined);
+    if (cached) {
+      recordGeminiCache("captions", existing?.episodeId ?? newEpisodeId.current);
+      return commit(cached);
+    }
+    if (existing?.episodeId && existing.sourceRevision) {
+      const saved = await readProductionCheckpoint(existing.episodeId, existing.sourceRevision).catch(() => undefined);
+      signal.throwIfAborted();
+      const cues = saved?.shorts?.ranges.find(([key]) => key === rangeKey)?.[1];
+      if (cues) {
+        await verifyHistory();
+        recordGeminiCache("captions", existing?.episodeId ?? newEpisodeId.current);
+        saveEpisodeDraft(existing.episodeId, existing.sourceRevision, rangeKey, cues);
+        return commit(cues);
+      }
     }
     if (!settings.apiKey) throw new Error("保存済みの字幕が区間全体にありません。Gemini APIキーを設定するか、字幕をオフにしてください。");
     setStatus("この区間の音声を取り出しています…");
+    const { prepareCaptionAudio } = await loadClipLib();
+    await verifyHistory();
     const extract = async () => {
       const prepared = await measureStage("caption-conversion", () => prepareCaptionAudio(file, startSec, endSec, signal));
       signal.throwIfAborted();
@@ -491,6 +624,7 @@ export default function ShortsPanel({ settings, previousTitles, onModelChanged, 
       return prepared.wav;
     };
     const model = settings.captionModel || settings.model;
+    await checkGeminiBudget("captions", model, true);
     const splitKey = JSON.stringify([rangeKey, model, settings.prompt.glossary]);
     let parts = splitDrafts.current.get(splitKey);
     if (!parts) {
@@ -502,25 +636,26 @@ export default function ShortsPanel({ settings, previousTitles, onModelChanged, 
     const audio = parts.model || useDirectCaptionAudio(durationMs)
       ? { wav: await getWav() }
       : await rangeCacheRef.current.get(rangeKey, settings.apiKey, extract, bytes =>
-        withDeadline(signal, 45_000, deadline => uploadEpisodeAudio(settings.apiKey, bytes, setStatus, undefined, deadline, "audio/wav")));
+        withDeadline(signal, 45_000, deadline => uploadEpisodeAudio(settings.apiKey, bytes, setStatus, undefined, deadline, "audio/wav", episodeId)));
     signal.throwIfAborted();
     const raw = await transcribeRange({
-      apiKey: settings.apiKey, model, audio, durationMs, glossary: settings.prompt.glossary,
+      episodeId, apiKey: settings.apiKey, model, audio, durationMs, glossary: settings.prompt.glossary,
       onStatus: setStatus, signal, getWav, splitDrafts: parts,
     });
     splitDrafts.current.delete(splitKey);
     signal.throwIfAborted();
     setStatus("字幕を調整しています…");
     const aligned = await measureStage("caption-alignment", async () => alignCues(raw, captionActivity.current.get(rangeKey) ?? [], durationMs, true));
+    await verifyHistory();
+    signal.throwIfAborted();
     rangeDrafts.current.set(rangeKey, aligned);
     const savedId = existing?.episodeId ?? newEpisodeId.current;
-    if (savedId) saveEpisodeDraft(savedId, rangeKey, aligned);
+    if (savedId && sourceId) saveEpisodeDraft(savedId, sourceId, rangeKey, aligned);
     if (rangeDrafts.current.size > 4) {
       const oldest = rangeDrafts.current.keys().next().value;
       if (oldest !== undefined) rangeDrafts.current.delete(oldest);
     }
-    setCaptions(prev => ({ ...prev, [i]: aligned }));
-    return aligned;
+    return commit(aligned);
   };
 
   /** 書き出す前に字幕を確認・修正できるようにする。焼き込んでからでは直せないため。 */
@@ -569,12 +704,18 @@ export default function ShortsPanel({ settings, previousTitles, onModelChanged, 
     const file = fileRef.current!;
     const clip = clips[i];
     const { startSec, endSec } = rangeOf(i);
+    const priorOrigin = captionOrigins.current.get(i);
     const segments = withCaptions ? await buildCaptions(i, signal) : [];
+    const origin = captionOrigins.current.get(i);
     signal.throwIfAborted();
     if (segments.some(cue => cue.startMs === null || cue.endMs === null)) {
       throw new Error("時刻が未確定の字幕があります。字幕の下書きで時刻を入力してから、書き出しを再試行してください。");
     }
-    const captionCues = displayCues(segments, speakers, speakerLinks[i] ?? {}, Math.round((endSec - startSec) * 1000));
+    const captionCues = displayCues(segments, speakers, priorOrigin && priorOrigin !== origin ? {} : speakerLinks[i] ?? {}, Math.round((endSec - startSec) * 1000));
+    if (!feature) throw new Error("エピソードを選抜してください。");
+    const latest = await getFeature(feature.episodeId);
+    if (!latest?.selected || !latest.title || !latest.number || latest.title !== feature.title || latest.number !== feature.number) throw new Error("動画化の選抜・本編情報が変わりました。確認してください。");
+    const parent: ShortParent = { episodeId: latest.episodeId, title: latest.title, number: latest.number };
     const { renderClip } = await loadClipLib();
     setStatus(`動画を書き出しています…(${clip.hook || `候補${i + 1}`})`);
     const [bitmap, logo] = await Promise.all([
@@ -593,6 +734,7 @@ export default function ShortsPanel({ settings, previousTitles, onModelChanged, 
         startSec,
         endSec,
         hook: clip.hook,
+        episodeNumber: parent.number,
         showName: settings.prompt.showName || "BRIDGE RADIO",
         accent: settings.accentColor,
         captionCues,
@@ -610,6 +752,10 @@ export default function ShortsPanel({ settings, previousTitles, onModelChanged, 
       logo?.close();
     }
     signal.throwIfAborted();
+    if (withCaptions && existing && (await historyCaptionPlan(startSec, endSec, signal)).origin !== origin) {
+      dropResult(i);
+      throw new Error("書き出し中に履歴の字幕が更新されました。最新の字幕で再試行してください。");
+    }
     const url = URL.createObjectURL(blob);
     urlsRef.current.add(url);
     setResults((prev) => {
@@ -620,10 +766,11 @@ export default function ShortsPanel({ settings, previousTitles, onModelChanged, 
       }
       const extension = blob.type === "video/mp4" ? "mp4" : "webm";
       const title = clip.hook || `候補${i + 1}`;
-      const post = [clip.socialPost, clip.hashtags?.join(" ")].filter(Boolean).join("\n\n");
+      const description = withParentTitle(clip.socialPost ?? "", parent);
+      const post = [description, clip.hashtags?.join(" ")].filter(Boolean).join("\n\n");
       return { ...prev, [i]: {
         blob, url, filename: `short${i + 1}.${extension}`, title, post,
-        description: clip.socialPost ?? "", hashtags: clip.hashtags ?? [],
+        description, parent, hashtags: clip.hashtags ?? [],
         startMs: Math.round(startSec * 1000), endMs: Math.round(endSec * 1000),
       } };
     });
@@ -631,6 +778,7 @@ export default function ShortsPanel({ settings, previousTitles, onModelChanged, 
 
   /** One decoder/encoder at a time. Commit each result before starting the next candidate. */
   const make = async (indexes: number[]) => {
+    if (!canGenerate || !feature) { setError("この回を動画化に選抜し、本編タイトルと回番号を保存してください。"); return; }
     if (!fileRef.current || indexes.length === 0 || abortRef.current || !cap) return;
     const controller = new AbortController();
     abortRef.current = controller;
@@ -756,7 +904,7 @@ export default function ShortsPanel({ settings, previousTitles, onModelChanged, 
     }
   };
 
-  const busy =
+  const busy = resuming ||
     phase === "extracting" || phase === "finding" || phase === "rendering" || phase === "captioning";
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   useEffect(() => {
@@ -780,7 +928,9 @@ export default function ShortsPanel({ settings, previousTitles, onModelChanged, 
   const selectedLinks = speakerLinks[selected] ?? {};
   const doneCount = completedVideos.length;
   const batchTargets = checked.filter(i => !results[i] || failures[i]).sort((a, b) => a - b);
-  const allTargets = clips.flatMap((_, i) => !results[i] || failures[i] ? [i] : []);
+  const recommended = qualityClips(clips);
+  const qualityTargets = clips.flatMap((clip, i) => recommended.includes(clip) ? [i] : []);
+  const allTargets = qualityTargets.filter(i => !results[i] || failures[i]);
   const failedIndexes = Object.keys(failures).map(Number);
   const overallProgress = batch ? (batch.position - 1 + progress) / batch.total : progress;
 
@@ -802,7 +952,23 @@ export default function ShortsPanel({ settings, previousTitles, onModelChanged, 
         </div>
       )}
 
-      {!existing && phase === "idle" && clips.length === 0 && fileRef.current && (
+      {!existing && production?.edited && (
+        <section className="card">
+          <p>編集済み本編 {production.edited.file.name}</p>
+          <p>番組分析とショート動画には原音を使います。{!production.original && "続けるには原音を選択してください。"}</p>
+        </section>
+      )}
+      {checkpointError && <p role="status">制作の途中経過を端末に保存できませんでした。必要な動画を保存してから画面を閉じてください。</p>}
+      {!existing && (!busy || resuming) && production?.original && fileRef.current !== production.original.file && (
+        <section className="card">
+          <p>原音 {production.original.file.name}</p>
+          <button type="button" disabled={resuming} onClick={() => void resumeProduction()}>
+            {resuming ? "保存した制作を確認中…" : "保存した制作を再開する"}
+          </button>
+          {!settings.apiKey && <p>候補生成には設定でGemini APIキーを登録してください。</p>}
+        </section>
+      )}
+      {!existing && !resuming && phase === "idle" && clips.length === 0 && fileRef.current && (
         <div className="card">
           <p className="muted">{fileInfo} — 完了した音声処理・有効な送信済み音声を再利用します。</p>
           <button className="primary" onClick={() => void findCandidates()}>候補の抽出を再開する</button>
@@ -813,6 +979,7 @@ export default function ShortsPanel({ settings, previousTitles, onModelChanged, 
           <input
             type="file"
             aria-label="音声または動画を選択"
+            disabled={resuming}
             accept="audio/*,video/*,.wav,.mp3,.m4a,.aac,.mp4,.mov,.m4v,.webm,.flac,.opus,.ogg,.caf"
             onChange={(e) => {
               const f = e.target.files?.[0];
@@ -865,13 +1032,14 @@ export default function ShortsPanel({ settings, previousTitles, onModelChanged, 
         <button type="button" className="primary" disabled={!settings.apiKey} onClick={() => void findCandidates()}>この素材から候補を作る</button>
         {!settings.apiKey && <p>候補を作るにはGemini APIキーを設定してください。</p>}
       </section>}
+      {feature && !busy && <Selection feature={feature} clips={clips} edit={openFeature} allowExisting={!!existing?.featureEpisodeId} suggestedTitle={spotify?.titles[0] ?? ""} />}
       {batchSummary && <p role="status" className="card">{batchSummary}</p>}
       {clips.length > 0 && !busy && (
         <div className="card">
           <h2>✂️ ショートの候補</h2>
-          <button type="button" className="primary shorts-all-generate" disabled={!cap || !allTargets.length}
-            onClick={() => { setChecked(clips.map((_, i) => i)); void make(allTargets); }}>
-            すべてのショート動画をまとめて生成
+          <button type="button" className="primary shorts-all-generate" disabled={!cap || !canGenerate || !allTargets.length}
+            onClick={() => { setChecked(qualityTargets); void make(allTargets); }}>
+            推奨ショート動画をまとめて生成
           </button>
           <p className="muted">{fileInfo}</p>
           <div className="row-buttons">
@@ -906,7 +1074,7 @@ export default function ShortsPanel({ settings, previousTitles, onModelChanged, 
                 </div>
                 {failures[i] && <div className="error">
                   <p>{failures[i]}</p>
-                  <button type="button" disabled={!cap} onClick={() => void make([i])}>候補{i + 1}を再試行</button>
+                  <button type="button" disabled={!cap || !canGenerate} onClick={() => void make([i])}>候補{i + 1}を再試行</button>
                 </div>}
                 <ClipDetails clip={c} />
               </div>
@@ -975,14 +1143,14 @@ export default function ShortsPanel({ settings, previousTitles, onModelChanged, 
               {withCaptions && !lines && (
                 <button onClick={prepareCaptions}>📝 先に字幕を作って確認する</button>
               )}
-              <button className="primary" onClick={() => void make([selected])}>
+              <button className="primary" disabled={!canGenerate} onClick={() => void make([selected])}>
                 🎬 この範囲を縦型ショートにする
               </button>
-              <button type="button" className="primary" disabled={!batchTargets.length} onClick={() => void make(batchTargets)}>
+              <button type="button" className="primary" disabled={!canGenerate || !batchTargets.length} onClick={() => void make(batchTargets)}>
                 選択した動画をまとめて生成
               </button>
               {failedIndexes.length > 0 && (
-                <button type="button" onClick={() => void make(failedIndexes)}>失敗した動画だけ再試行</button>
+                <button type="button" disabled={!canGenerate} onClick={() => void make(failedIndexes)}>失敗した動画だけ再試行</button>
               )}
             </>
           )}
@@ -1151,11 +1319,13 @@ export default function ShortsPanel({ settings, previousTitles, onModelChanged, 
                 <label>投稿文（{video.title}）
                   <textarea value={video.description} disabled={busy} onChange={event => {
                     const description = event.target.value;
-                    setClips(previous => previous.map((clip, index) => index === video.index ? { ...clip, socialPost: description } : clip));
+                    const original = video.parent ? `本編 #${video.parent.number}「${video.parent.title}」` : "";
+                    const social = original && description.endsWith(original) ? description.slice(0, -original.length).trimEnd() : description;
+                    setClips(previous => previous.map((clip, index) => index === video.index ? { ...clip, socialPost: social } : clip));
                     setResults(previous => {
                       const result = previous[video.index];
                       if (!result || result.url !== video.url) return previous;
-                      const post = [description, result.hashtags.join(" ")].filter(Boolean).join("\n\n");
+                      const post = [withParentTitle(description, result.parent), result.hashtags.join(" ")].filter(Boolean).join("\n\n");
                       return { ...previous, [video.index]: { ...result, description, post } };
                     });
                   }} />
@@ -1172,7 +1342,7 @@ export default function ShortsPanel({ settings, previousTitles, onModelChanged, 
         <DriveSavePanel videos={completedVideos} source={fileRef.current} encoding={busy} />
       )}
 
-      {!existing && clips.length > 0 && (
+      {!existing && (clips.length > 0 || spotify || spotifyBusy || spotifyError) && (
         <section className="card">
           <h2>Spotify用タイトル・概要欄</h2>
           {spotifyBusy && <p role="status">文章を準備中です。ショートの編集を進められます。</p>}
@@ -1183,7 +1353,7 @@ export default function ShortsPanel({ settings, previousTitles, onModelChanged, 
         </section>
       )}
 
-      {!existing && clips.length > 0 && !busy && (
+      {!existing && (clips.length > 0 || analysisRef.current) && !busy && (
         <div className="card">
           <button
             onClick={() => {
@@ -1206,6 +1376,7 @@ export default function ShortsPanel({ settings, previousTitles, onModelChanged, 
               rangeDrafts.current.clear();
               splitDrafts.current.clear();
               newEpisodeId.current = undefined;
+              setSessionId(undefined);
               for (const u of urlsRef.current) URL.revokeObjectURL(u);
               urlsRef.current.clear();
               setResults({});

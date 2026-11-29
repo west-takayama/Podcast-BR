@@ -1,0 +1,35 @@
+BRIDGE RADIO AI STUDIO — Third-party notices
+
+Mediabunny 1.51.0, Mozilla Public License 2.0
+License: licenses/mediabunny.txt
+Source: https://github.com/Vanilagy/mediabunny/tree/v1.51.0
+
+@mediabunny/mp3-encoder 1.51.0, Mozilla Public License 2.0
+License: licenses/mediabunny-mp3-encoder.txt
+Source and bridge build instructions:
+https://github.com/Vanilagy/mediabunny/tree/v1.51.0/packages/mp3-encoder
+This encoder uses LAME 3.100 under the GNU Lesser General Public License.
+Local license: licenses/lame-3.100.txt
+LAME source and license: https://lame.sourceforge.io/
+https://sourceforge.net/projects/lame/files/lame/3.100/
+https://lame.sourceforge.io/license.txt
+Corresponding upstream archive mirror: https://deb.debian.org/debian/pool/main/l/lame/lame_3.100.orig.tar.gz
+SHA-256: ddfe36cab873794038ae2c1210557ad34857a4b6bdc515785d1da9e175b1da1e
+
+React, React DOM, Scheduler and Noble Hashes, MIT
+Licenses: licenses/react.txt, licenses/react-dom.txt,
+licenses/scheduler.txt, licenses/noble-hashes.txt
+Sources: https://github.com/facebook/react and https://github.com/paulmillr/noble-hashes
+
+CI distribution build LAME corresponding source and replacement
+LAME 3.100 build source (upstream audio test fixtures excluded): licenses/sources/lame-3.100-build-source.tar.gz
+Bridge source: licenses/sources/lame-bridge.c
+Build recipe: licenses/sources/rebuild-lame.sh
+MPL source including the distribution build worker adaptations:
+licenses/sources/mp3-wrapper-source.tar.gz
+The LAME implementation is loaded as codec/lame.mjs and codec/studio.wasm at
+runtime. You may replace both files together in a copy of this static site.
+The wrapper requires the init_lame, encode_samples, flush_lame and close_lame
+bridge symbols. LGPL-related reverse engineering for debugging modifications
+is permitted. Native browser H.264 and AAC encoder binaries are not distributed
+by this site.
