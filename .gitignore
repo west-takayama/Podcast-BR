@@ -11,3 +11,7 @@ e2e/*.json
 e2e/*.mp3
 
 !e2e/package.json
+
+# Rebuilt by prepare-distribution-codec.sh for CI distribution.
+public/codec/
+public/licenses/sources/

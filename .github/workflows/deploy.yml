@@ -25,8 +25,24 @@ jobs:
       - run: python -m pip install mutagen
       - run: npm ci
       - run: npm test
-      - run: npm run build
+      - name: Rebuild LAME with pinned Emscripten
+        run: |
+          git init -q "$RUNNER_TEMP/emsdk"
+          git -C "$RUNNER_TEMP/emsdk" fetch -q --depth 1 https://github.com/emscripten-core/emsdk.git b2436aafa7351ee1b581f15841f1b45ed716a279
+          git -C "$RUNNER_TEMP/emsdk" checkout -q FETCH_HEAD
+          "$RUNNER_TEMP/emsdk/emsdk" install 4.0.21
+          "$RUNNER_TEMP/emsdk/emsdk" activate 4.0.21
+          source "$RUNNER_TEMP/emsdk/emsdk_env.sh"
+          sh scripts/prepare-distribution-codec.sh
+      - run: npm run build -- --mode distribution
       - run: node scripts/check-public-build.mjs
+      - run: python scripts/check-distribution.py dist
+      - name: Upload inspectable distribution ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: ai-studio-distribution
+          path: dist/
+          if-no-files-found: error
       - id: upload
         uses: actions/upload-pages-artifact@v5.0.0
         with:

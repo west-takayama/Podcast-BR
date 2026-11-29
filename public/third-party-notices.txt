@@ -20,3 +20,16 @@ React, React DOM, Scheduler and Noble Hashes, MIT
 Licenses: licenses/react.txt, licenses/react-dom.txt,
 licenses/scheduler.txt, licenses/noble-hashes.txt
 Sources: https://github.com/facebook/react and https://github.com/paulmillr/noble-hashes
+
+CI distribution build LAME corresponding source and replacement
+LAME 3.100 build source (upstream audio test fixtures excluded): licenses/sources/lame-3.100-build-source.tar.gz
+Bridge source: licenses/sources/lame-bridge.c
+Build recipe: licenses/sources/rebuild-lame.sh
+MPL source including the distribution build worker adaptations:
+licenses/sources/mp3-wrapper-source.tar.gz
+The LAME implementation is loaded as codec/lame.mjs and codec/studio.wasm at
+runtime. You may replace both files together in a copy of this static site.
+The wrapper requires the init_lame, encode_samples, flush_lame and close_lame
+bridge symbols. LGPL-related reverse engineering for debugging modifications
+is permitted. Native browser H.264 and AAC encoder binaries are not distributed
+by this site.

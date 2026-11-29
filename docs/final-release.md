@@ -45,3 +45,19 @@ LAME 3.100の原典アーカイブ SHA-256 は `ddfe36cab873794038ae2c1210557ad3
 - 未対応コーデックと未対応の保存領域を再現し、編集済み音源が元のバイト列で保存できることを確認。
 - 履歴DBを保持したまま2.4.1から3.0に更新し、旧版へ戻す試験を2回確認。Service Workerがページを制御したことを確認してから更新し、待機と操作者による切替を経由。
 - ローカルHTTPS隔離環境は57直URLで未認証GET・HEADに401、認証後HEADに200とprivate/no-storeを確認。実ホスティングは未確認。
+
+## 正式配布CIの成果物検査
+
+配布ジョブは Emscripten SDK 4.0.21 を固定して `scripts/prepare-distribution-codec.sh` で LAME 3.100 を再ビルドし、配布モードでビルドする。通常の開発ビルドは既存のnpmパッケージを利用する。配布用Wasmは試験版と同じSHA-256を要求し、配布物には差し替え可能なローダーとWasm、ソース・Cブリッジ・再ビルド手順・ライセンスを含める。
+
+同じ `dist/` を監査用 `ai-studio-distribution` ZIP と GitHub Pages 用成果物に渡す。ZIPを取得して展開したディレクトリを `<展開先>` に指定し、次を実行する。
+
+```sh
+node scripts/check-public-build.mjs <展開先>
+python3 scripts/check-distribution.py <展開先>
+python3 -m http.server 4326 --bind 127.0.0.1 --directory <展開先>
+# 別シェルで実行。Chromium、FFmpeg、FFprobeを使用する。
+node e2e/distribution.js <展開先> http://127.0.0.1:4326/
+```
+
+実行試験は同梱ワーカーとWasmでのMP3出力と、配布版モジュールからの4秒の360p MP4書き出しを検証する。Linux Chromium環境では、MP4のAAC入力に同じ合成素材から作ったFFmpegの試験用AACパケットを使用する。iPhoneのネイティブAACは実機で検証する。
