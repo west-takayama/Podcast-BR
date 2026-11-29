@@ -11,7 +11,7 @@ const controls = document.getElementById("actions") as HTMLFieldSetElement;
 const link = document.getElementById("result") as HTMLAnchorElement;
 const source = document.getElementById("source") as HTMLInputElement;
 const config = readDriveConfig();
-const folderId = import.meta.env.VITE_folderId_ID?.trim() ?? "";
+const folderId = import.meta.env.VITE_CONNECT_FOLDER_ID?.trim() ?? "";
 let connection: Awaited<ReturnType<typeof requestDriveToken>> | undefined;
 let folder = false;
 let instruction: Instruction | undefined;
