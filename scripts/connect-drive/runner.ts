@@ -1,3 +1,4 @@
+import { ConnectRunFailure } from "../../src/modules/connect/failure";
 import { chooseDriveItem, loadDriveLibraries, inspectDriveConfig, requestDriveToken, validDriveConfig, writeDriveConfig } from "../../src/lib/driveOAuth";
 import { DriveSaveError, verifyCandidateFolder } from "../../src/lib/driveSave";
 import type { Instruction } from "../../src/modules/connect/contract";
@@ -24,6 +25,7 @@ const folderId = import.meta.env.VITE_CONNECT_FOLDER_ID?.trim() ?? "";
 let connection: Awaited<ReturnType<typeof requestDriveToken>> | undefined;
 let folder = false;
 let instruction: Instruction | undefined;
+let sourceNeedsGrant = false;
 let selectedFileId: string | undefined;
 let available: { fileId: string; instruction: Instruction }[] = [];
 const jobs = document.getElementById("jobs") as HTMLSelectElement;
@@ -51,7 +53,7 @@ function update() {
   button("instruction").disabled = dirty || !connection || !folder;
   button("refresh-jobs").disabled = dirty || !connection || !folder;
   jobs.disabled = dirty || !connection || !folder;
-  button("grant-source").hidden = !instruction?.sourceDriveId || instruction.executorId !== device;
+  button("grant-source").hidden = !sourceNeedsGrant || !instruction?.sourceDriveId || instruction.executorId !== device;
   source.closest("label")!.hidden = !!instruction?.sourceDriveId;
   button("execute").disabled = dirty || !folder || !instruction || instruction.executorId !== device || (!instruction.sourceDriveId && !source.files?.length);
 }
@@ -74,6 +76,7 @@ function on(id: string, action: (signal: AbortSignal) => Promise<void>) {
     try {
       await action(controller.signal);
     } catch (error) {
+      if (error instanceof ConnectRunFailure && error.detail.code === "source-access-required") sourceNeedsGrant = true;
       if (error instanceof DriveSaveError && error.status === 401) {
         connection = undefined;
         folder = false;
@@ -102,6 +105,7 @@ on("folder", async signal => {
   else status("フォルダへのアクセスを確認できません。");
 });
 function showInstruction(value?: Instruction, fileId?: string) {
+  if (selectedFileId !== fileId || instruction?.sourceDriveId !== value?.sourceDriveId) sourceNeedsGrant = false;
   selectedFileId = fileId;
   instruction = value;
   link.hidden = true;
@@ -137,13 +141,13 @@ jobs.onchange = () => {
   showInstruction(selected?.instruction, selected?.fileId);
 };
 on("instruction", async signal => {
-  showInstruction();
-  const id = await chooseDriveItem(config, token(), signal, { folder: false, title: "CONNECTの指示JSONを選択してください。" });
+  const id = await chooseDriveItem(config, token(), signal, { folder: false, title: "CONNECTの指示JSONを選択してください。", query: "connect-instruction-" });
   showInstruction(await connectDrive(folderId, token(), signal).read(id), id);
 });
 on("grant-source", async signal => {
   await chooseDriveItem(config, token(), signal, { folder: false, allowedId: instruction!.sourceDriveId,
-    title: "指示に指定されたDrive音源を選択してください。", mimeTypes: "audio/mpeg,audio/wav,audio/x-wav,audio/wave" });
+    title: "指示に指定されたDrive音源を選択してください。", mimeTypes: "audio/mpeg,audio/mp3,audio/wav,audio/x-wav,audio/wave,audio/vnd.wave,application/octet-stream" });
+  sourceNeedsGrant = false;
   status("Drive音源を指定しました。制作開始時にハッシュを照合します。");
 });
 on("execute", async signal => {
@@ -152,6 +156,7 @@ on("execute", async signal => {
     showInstruction(current, selectedFileId);
     throw new Error("指示が更新されました。内容を確認してから制作を開始してください。");
   }
+  sourceNeedsGrant = false;
   const result = await runInstruction(instruction!, instruction!.sourceDriveId ? undefined : source.files?.[0], folderId, token(), signal, status);
   link.href = "https://drive.google.com/open?id=" + encodeURIComponent(result.driveFileId);
   link.hidden = false;

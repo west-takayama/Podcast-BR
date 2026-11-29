@@ -22,7 +22,7 @@ const answer = value => ({ candidates: [{ content: { parts: [{ text: JSON.string
     assert.equal((await fetch(origin + "/e2e/fixture-aac.ts")).status, 200);
     assert.equal((await fetch(origin + "/scripts/connect-drive/runner.ts")).status, 200);
     const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
-    await page.addInitScript(({ folder }) => {
+    await page.addInitScript(({ folder, sourceId }) => {
       localStorage.setItem("studio-drive-public-config", JSON.stringify({
         clientId: "mock.apps.googleusercontent.com", project: "123", pickerKey: "mock",
       }));
@@ -34,7 +34,7 @@ const answer = value => ({ candidates: [{ content: { parts: [{ text: JSON.string
         setDeveloperKey() { return this; }
         setAppId() { return this; }
         setOrigin() { return this; }
-        setTitle(title) { this.id = title.includes("JSON") ? "instruction" : folder; return this; }
+        setTitle(title) { this.id = title.includes("JSON") ? (window.fixturePickerInstruction || "instruction") : title.includes("Drive音源") ? sourceId : folder; return this; }
         setCallback(callback) { this.callback = callback; return this; }
         build() { return { setVisible: visible => { if (visible) queueMicrotask(() => this.callback({ action: "picked", docs: [{ id: this.id }] })); } }; }
       }
@@ -52,7 +52,7 @@ const answer = value => ({ candidates: [{ content: { parts: [{ text: JSON.string
         picker: { PickerBuilder: Picker, DocsView: View, ViewId: { FOLDERS: "folder", DOCS: "docs" },
           Action: { PICKED: "picked", CANCEL: "cancel" } },
       };
-    }, { folder });
+    }, { folder, sourceId });
 
     let instruction;
     let folderGranted = false;
@@ -61,6 +61,8 @@ const answer = value => ({ candidates: [{ content: { parts: [{ text: JSON.string
     let firstId;
     let downloads = 0;
     let expire = false;
+    let sourceDenied = v3;
+    let readReport = 0;
     let sourceBytes = readFileSync(path);
     const files = new Map(), uploads = new Map(), generations = [], unexpected = [];
     const cors = {
@@ -80,15 +82,22 @@ const answer = value => ({ candidates: [{ content: { parts: [{ text: JSON.string
       }
       if (url.pathname === "/drive/v3/files") {
         const q = url.searchParams.get("q") ?? "";
-        if (q.includes("connect-instruction-")) return reply(200, { files: [{ id: "instruction", name: "connect-instruction-fixture.json" }] });
+        if (q.includes("connect-instruction-")) return reply(200, { files: [{ id: "instruction", name: "connect-instruction-fixture.json" },
+          { id: "fixture-report", name: "connect-instruction-fixture-result.json" }] });
         return reply(200, { files: q.includes(folder) ? [...files.values()].map(item => item.meta) : [] });
       }
+      if (url.pathname === "/drive/v3/files/fixture-report") {
+        if (url.searchParams.has("alt")) readReport++;
+        return reply(200, { id: "fixture-report", name: "connect-instruction-fixture-result.json", parents: [folder],
+          mimeType: "application/json", size: "150" });
+      }
       if (url.pathname === "/drive/v3/files/" + sourceId) {
+        if (sourceDenied) return reply(404, {});
         if (url.searchParams.has("alt")) {
           downloads++;
           return route.fulfill({ status: 200, body: sourceBytes, headers: { ...cors, "content-type": "audio/wav" } });
         }
-        return reply(200, { id: sourceId, parents: [folder], mimeType: "audio/wav", size: String(sourceBytes.length), sha256Checksum: hash(sourceBytes) });
+        return reply(200, { id: sourceId, parents: [folder], name: "fixture.wav", mimeType: v3 ? "application/octet-stream" : "audio/wav", size: String(sourceBytes.length) });
       }
       if (url.pathname === "/drive/v3/files/instruction") {
         if (expire) { expire = false; return reply(401, {}); }
@@ -151,6 +160,37 @@ const answer = value => ({ candidates: [{ content: { parts: [{ text: JSON.string
     await page.getByText(instruction.description, { exact: false }).waitFor();
     if (!v3) await page.locator("#source").setInputFiles(path);
     const execute = page.locator("#execute");
+    if (v3) {
+      assert.equal(await page.locator("#jobs option").count(), 2);
+      assert.equal(await page.locator("#grant-source").isVisible(), false);
+      await page.evaluate(() => { window.fixturePickerInstruction = "fixture-report"; });
+      await page.locator("#instruction").click();
+      await page.getByText(/32KB以下の指示JSON/).waitFor();
+      assert.match(await page.locator("#summary").innerText(), /既存タイトル/);
+      assert.equal(readReport, 0);
+      await execute.click();
+      await page.getByText(/source-access-required/).waitFor();
+      assert.match(await page.locator("#summary").innerText(), /既存タイトル/);
+      assert.deepEqual(generations, []);
+      const failure = [...files.values()].find(item => item.meta.name.includes("-failure-"));
+      const detail = JSON.parse(failure.bytes);
+      assert.equal(detail.stage, "source-access");
+      assert.equal(detail.code, "source-access-required");
+      assert.ok(Number.isFinite(detail.elapsedMs));
+      assert.ok(Number.isFinite(detail.stageElapsedMs));
+      await page.locator("#grant-source").click();
+      sourceDenied = false;
+      const original = sourceBytes;
+      sourceBytes = Buffer.from(original);
+      sourceBytes[sourceBytes.length - 1] ^= 1;
+      await execute.click();
+      await page.getByText(/source-hash-mismatch/).waitFor();
+      assert.match(await page.locator("#summary").innerText(), /既存タイトル/);
+      assert.deepEqual(generations, []);
+      assert.ok([...files.values()].filter(item => item.meta.name.includes("-failure-")).map(item => JSON.parse(item.bytes))
+        .some(report => report.stage === "source-hash" && report.code === "source-hash-mismatch"));
+      sourceBytes = original;
+    }
     await execute.click();
     await page.getByText(/HTTP 503/).waitFor({ timeout: 60_000 });
     assert.deepEqual(generations, ["clips", "caption"]);
@@ -202,7 +242,7 @@ const answer = value => ({ candidates: [{ content: { parts: [{ text: JSON.string
     }, { input: instruction, folder });
     assert.ok(otherDeviceRejected);
     if (v3) {
-      assert.equal(downloads, 1, "audio must be reused after an ambiguous save and reload");
+      assert.equal(downloads, 2, "hash mismatch is downloaded again, but the accepted audio is reused after the ambiguous save");
       assert.ok(receipt.outputs[0].publisherManifestId);
       const candidates = await page.evaluate(async () => {
         const { listCandidates, verifiedVideo } = await import("/src/modules/publisher/drive.ts");
@@ -211,8 +251,9 @@ const answer = value => ({ candidates: [{ content: { parts: [{ text: JSON.string
         return Promise.all(candidates.map(async item => ({ title: item.title, digest: (await verifiedVideo(item, "fixture-drive", signal)).digest })));
       });
       assert.deepEqual(candidates, [{ title: instruction.title, digest: receipt.outputs[0].sha256 }]);
-      const failure = [...files.values()].find(item => item.meta.name.includes("-failure-"));
-      assert.equal(JSON.parse(failure.bytes).reason, "drive-http-503");
+      const failure = [...files.values()].filter(item => item.meta.name.includes("-failure-")).map(item => JSON.parse(item.bytes))
+        .find(item => item.code === "drive-http-503");
+      assert.equal(failure.stage, "drive-save");
     }
     const before = reserve;
     await execute.click();

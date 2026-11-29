@@ -1,3 +1,4 @@
+import { ConnectFailure, ConnectRunFailure, connectErrorCode, type ConnectStage } from "./failure";
 import { findClips } from "../editorial/analysis";
 import { transcribeRange, uploadEpisodeAudio, useDirectCaptionAudio } from "../../lib/gemini";
 import { alignCues } from "../../lib/video/captionAlignment";
@@ -37,6 +38,12 @@ function extract(file: File, settings: ReturnType<typeof loadSettings>, signal: 
 export async function runInstruction(input: Instruction, file: File | undefined, folderId: string, token: string, signal: AbortSignal, status: (value: string) => void) {
   if (input.executorId !== await executorId()) throw new Error("この端末に割り当てられた指示ではありません。");
   return singleExecutor("episode:" + input.episodeId, async () => {
+    const attemptStart = performance.now();
+    let stageStart = attemptStart;
+    let failureStage: ConnectStage = "journal";
+    const stage = (next: ConnectStage) => {
+      if (next !== failureStage) { failureStage = next; stageStart = performance.now(); }
+    };
     const key = "episode:" + input.episodeId;
     const prior = await connectStore<Journal>(key);
     if (prior && (prior.folderId !== folderId || JSON.stringify(prior.input) !== JSON.stringify(input))) throw new Error("同じ配信回に異なる指示が登録されています。");
@@ -54,7 +61,23 @@ export async function runInstruction(input: Instruction, file: File | undefined,
       return { ...counts, geminiRequestsRecorded: entries.length, estimatedApiYen: entries.every(entry => entry.estimate !== undefined)
         ? entries.reduce((sum, entry) => sum + (entry.estimate ?? 0), 0) : null };
     };
+    const sendPendingFailure = async (deadline: AbortSignal) => {
+      const pending = journal.pendingFailure;
+      if (!pending) return;
+      const reporter = connectDrive(folderId, token, deadline);
+      pending.id ??= await reporter.reserve();
+      pending.body ??= new Blob([JSON.stringify({ format: "bridge-connect-status-v3", jobId: input.jobId,
+        episodeId: input.episodeId, status: "failed", reason: pending.detail.code, ...pending.detail, usage: await usage(),
+        saved: Object.entries(journal.outputs).filter(([, output]) => output.saved).map(([role]) => role),
+        publication: "approval-required" })], { type: "application/json" });
+      await persist();
+      await reporter.save(pending.id, input.jobId, "failure-" + pending.id, pending.body, () => {});
+      delete journal.pendingFailure;
+      await persist();
+    };
     try {
+      await persist();
+      if (journal.pendingFailure) await withDeadline(signal, 8_000, sendPendingFailure).catch(() => {});
       if (!journal.receipt) {
         if (input.format === "bridge-connect-v3" && !journal.startReport?.saved) {
           await withDeadline(signal, 8_000, async deadline => {
@@ -72,19 +95,27 @@ export async function runInstruction(input: Instruction, file: File | undefined,
         }
         if (input.sourceDriveId) {
           status("Driveから音源を取得・照合しています。");
-          file = await drive.downloadAudio(input.sourceDriveId, input.sourceSha256, sourceName);
+          file = await drive.downloadAudio(input.sourceDriveId, input.sourceSha256, sourceName, stage);
         }
-        if (!file || !validateAudioOutput(file) || await blobDigest(file, signal) !== input.sourceSha256) {
-          throw new Error("指示に指定されたMP3・WAVと一致しません。");
+        stage("source-hash");
+        if (!file || !validateAudioOutput(file) || (!input.sourceDriveId && await blobDigest(file, signal) !== input.sourceSha256)) {
+          throw new ConnectFailure("source-hash-mismatch", "指示に指定されたMP3・WAVと一致しません。");
         }
-        const { durationSec } = await (await clipLib()).inspectClipSource(file);
-        if (!Number.isFinite(durationSec) || durationSec < 1 || durationSec > 12 * 3600) throw new Error("素材の長さは1秒以上12時間以内です。");
+        stage("source-decode");
+        const { durationSec } = await (await clipLib()).inspectClipSource(file).catch(error => {
+          if (connectErrorCode(error) !== "unexpected") throw error;
+          throw new ConnectFailure("source-decode-failed", "音源のデコードまたは長さの確認に失敗しました。");
+        });
+        if (!Number.isFinite(durationSec) || durationSec < 1 || durationSec > 12 * 3600) throw new ConnectFailure("source-duration", "素材の長さは1秒以上12時間以内です。");
         const settings = loadSettings();
 
         if (input.shorts && !journal.clips) {
-          if (!settings.apiKey || await isPaidGeminiConfigured()) throw new Error("候補選定には無料利用設定のGeminiキーが必要です。");
+          stage("gemini-candidates");
+          if (!settings.apiKey || await isPaidGeminiConfigured()) throw new ConnectFailure("gemini-settings", "候補選定には無料利用設定のGeminiキーが必要です。");
           status("候補選定用の音声を準備しています。");
+          stage("candidate-audio");
           const mp3 = await extract(file, settings, signal);
+          stage("gemini-candidates");
           journal.clips = (await findClips({ episodeId: ledgerId, mp3, durationSec, apiKey: settings.apiKey,
             model: settings.model, onStatus: status, signal })).slice(0, input.shorts);
           await persist();
@@ -93,6 +124,7 @@ export async function runInstruction(input: Instruction, file: File | undefined,
           ...(input.feature ? [{ key: "feature", clip: undefined }] : [])];
         for (const { key: role, clip } of outputs) {
           signal.throwIfAborted();
+          stage("drive-save");
           const output = journal.outputs[role] ??= { id: await drive.reserve() };
           if (output.saved && (!clip || input.format === "bridge-connect-v2" || output.manifest)) continue;
           const started = performance.now();
@@ -100,6 +132,7 @@ export async function runInstruction(input: Instruction, file: File | undefined,
           await persist();
           if (!output.saved && !output.body && !output.opfs) {
             if (!clip) {
+              stage("mp4-render");
               status("横長動画を生成しています。");
               const { generateLongVideo } = await import("../video/longVideo");
               const result = await generateLongVideo({ file, title: input.title, number: input.number, height: 360, signal,
@@ -110,20 +143,26 @@ export async function runInstruction(input: Instruction, file: File | undefined,
               const { startSec, endSec } = sourceClipRange(clip, { start: 0, end: 0 }, durationSec);
               const durationMs = Math.round((endSec - startSec) * 1000);
               if (input.captions && !output.captions) {
-                if (!settings.apiKey || await isPaidGeminiConfigured()) throw new Error("字幕生成には無料利用設定のGeminiキーが必要です。");
+                stage("gemini-captions");
+                if (!settings.apiKey || await isPaidGeminiConfigured()) throw new ConnectFailure("gemini-settings", "字幕生成には無料利用設定のGeminiキーが必要です。");
+                stage("caption-audio");
                 const { wav, activity } = await prepareCaptionAudio(file, startSec, endSec, signal);
+                stage("gemini-captions");
                 const audio = useDirectCaptionAudio(durationMs) ? { wav } : await withDeadline(signal, 45_000,
                   deadline => uploadEpisodeAudio(settings.apiKey, wav, status, undefined, deadline, "audio/wav", ledgerId));
                 const raw = await transcribeRange({ episodeId: ledgerId, apiKey: settings.apiKey, model: settings.captionModel || settings.model,
                   durationMs, audio, getWav: async () => wav, glossary: settings.prompt.glossary, onStatus: status, signal });
+                stage("caption-alignment");
                 output.captions = displayCues(alignCues(raw, activity, durationMs, true), [], {}, durationMs);
                 await persist();
               }
+              stage("mp4-capability");
               const capability = input.format === "bridge-connect-v3" ? await detectCapability() : undefined;
               if (input.format === "bridge-connect-v3" && !capability?.mp4) throw new DOMException("この端末で縦型H.264/AACを書き出せません。", "NotSupportedError");
               const logo = input.format === "bridge-connect-v3" ? await fetch(new URL("/icon-192.png", location.origin))
                 .then(response => response.ok ? response.blob().then(createImageBitmap) : undefined).catch(() => undefined) : undefined;
               try {
+                stage("mp4-render");
                 const video = await renderClip({ audioFile: file, startSec, endSec, hook: clip.hook, showName: settings.prompt.showName,
                   episodeNumber: input.number, accent: settings.accentColor, captionCues: output.captions, resolution: 720, signal, capability: capability ?? undefined, logo });
                 output.body = video.slice(0, video.size, video.type.split(";")[0]);
@@ -142,6 +181,7 @@ export async function runInstruction(input: Instruction, file: File | undefined,
             output.elapsedMs = Math.round(performance.now() - started);
             await persist();
           }
+          stage("drive-save");
           status(role + " 生成済み。Driveへ保存します。");
           const root = output.opfs ? await navigator.storage.getDirectory() : undefined;
           const pub = output.publisher;
@@ -159,6 +199,7 @@ export async function runInstruction(input: Instruction, file: File | undefined,
             if (opfs) await root?.removeEntry(opfs).catch(() => {});
           }
           if (pub && identity && !output.manifest) {
+            stage("publisher-save");
             output.manifestId ??= await drive.reserve();
             await persist();
             const parent = input.feature ? { episodeId: input.episodeId, title: input.title, number: input.number } : undefined;
@@ -170,6 +211,7 @@ export async function runInstruction(input: Instruction, file: File | undefined,
             await persist();
           }
         }
+        stage("result-save");
         const receipt = { format: "bridge-connect-result-v2", jobId: input.jobId, episodeId: input.episodeId,
           sourceSha256: input.sourceSha256, title: input.title, description: input.description,
           generation: "complete", storage: "complete", publication: "approval-required",
@@ -181,27 +223,28 @@ export async function runInstruction(input: Instruction, file: File | undefined,
         journal.receipt = { id: await drive.reserve(), body: new Blob([JSON.stringify(receipt)], { type: "application/json" }) };
         await persist();
       }
+      stage("result-save");
       journal.receipt.saved = await drive.save(journal.receipt.id, input.jobId, "result", journal.receipt.body, () => {});
       await persist();
       if (input.sourceDriveId) await navigator.storage.getDirectory().then(dir => dir.removeEntry(sourceName)).catch(() => {});
       return journal.receipt.saved;
     } catch (error) {
-      if (input.format === "bridge-connect-v3" && !signal.aborted &&
-          !(error instanceof DriveSaveError && [401, 403, 429].includes(error.status))) {
-        // Failure reporting is best-effort and never replaces the resumable local journal.
-        const reason = error instanceof DriveSaveError ? "drive-http-" + error.status
-          : error instanceof DOMException ? error.name : "production-error";
-        await withDeadline(signal, 8_000, async deadline => {
-          const reporter = connectDrive(folderId, token, deadline);
-          const body = new Blob([JSON.stringify({ format: "bridge-connect-status-v3", jobId: input.jobId,
-            episodeId: input.episodeId, status: "failed", reason, observedAt: new Date().toISOString(),
-            elapsedMs: journal.startedAt ? Date.now() - journal.startedAt : null, usage: await usage(),
-            saved: Object.entries(journal.outputs).filter(([, output]) => output.saved).map(([role]) => role),
-            publication: "approval-required" })], { type: "application/json" });
-          await reporter.save(await reporter.reserve(), input.jobId, "failure-" + Date.now(), body, () => {});
-        }).catch(() => {});
+      const now = performance.now();
+      const detail = { stage: failureStage, code: connectErrorCode(error), elapsedMs: Math.round(now - attemptStart),
+        stageElapsedMs: Math.round(now - stageStart), observedAt: new Date().toISOString() };
+      if (input.format === "bridge-connect-v3" && !journal.pendingFailure) {
+        journal.pendingFailure = { detail };
+        await persist().catch(() => {});
+        if (!signal.aborted && !(error instanceof DriveSaveError && [401, 403, 429].includes(error.status))) {
+          await withDeadline(signal, 8_000, sendPendingFailure).catch(() => {});
+        }
       }
-      throw error;
+      if (error instanceof DriveSaveError && error.status === 401) {
+        throw new DriveSaveError(401, `${error.message}（${detail.stage} / ${detail.code} / ${detail.elapsedMs}ms）`);
+      }
+      const message = error instanceof ConnectFailure || error instanceof DriveSaveError
+        ? error.message : "制作を中断しました。同じ指示で再試行できます。";
+      throw new ConnectRunFailure(detail, `${message}（${detail.stage} / ${detail.code} / ${detail.elapsedMs}ms）`);
     }
   });
 }
