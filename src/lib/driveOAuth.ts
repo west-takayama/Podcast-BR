@@ -132,14 +132,14 @@ export function requestDriveToken(clientId: string, selectAccount = false): Prom
 }
 
 export function chooseDriveItem(config: DriveConfig, token: string, signal: AbortSignal, options: {
-  folder: boolean; title: string; allowedId?: string;
+  folder: boolean; title: string; allowedId?: string; mimeTypes?: string;
 }): Promise<string> {
   return new Promise((resolve, reject) => {
     signal.throwIfAborted();
     const api = globals.google?.picker;
     if (!api) { reject(new Error("Google Pickerが準備できていません。")); return; }
     const view = new api.DocsView(options.folder ? api.ViewId.FOLDERS : api.ViewId.DOCS).setIncludeFolders(true)
-      .setSelectFolderEnabled(options.folder).setMimeTypes(options.folder ? "application/vnd.google-apps.folder" : "application/json");
+      .setSelectFolderEnabled(options.folder).setMimeTypes(options.folder ? "application/vnd.google-apps.folder" : options.mimeTypes ?? "application/json");
     const abort = () => { finish(); reject(new DOMException("中断しました", "AbortError")); };
     const finish = () => {
       signal.removeEventListener("abort", abort);

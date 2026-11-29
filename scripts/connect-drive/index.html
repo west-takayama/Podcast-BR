@@ -28,6 +28,9 @@ button,input{max-width:100%;font:inherit} pre{white-space:pre-wrap;overflow-wrap
   <button id="connect" type="button" disabled>Googleに接続</button>
   <button id="retry-libraries" type="button" hidden>読み込みを再試行</button>
   <button id="folder" type="button" disabled>CONNECTフォルダを指定</button>
+  <button id="refresh-jobs" type="button" disabled>指示一覧を更新</button>
+  <label>承認済み制作指示 <select id="jobs" disabled><option value="">指示を選択</option></select></label>
+  <button id="grant-source" type="button" hidden>PickerでこのDrive音源を許可</button>
   <button id="instruction" type="button" disabled>指示を選ぶ</button>
   <pre id="summary"></pre>
   <label>指示に指定された配信音源のMP3・WAV <input id="source" type="file" accept=".mp3,.wav"></label>

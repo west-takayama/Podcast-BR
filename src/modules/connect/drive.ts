@@ -1,5 +1,5 @@
 import { blobDigest, DriveSaveError, uploadDriveBlob } from "../../lib/driveSave";
-import { parseInstruction } from "./contract";
+import { parseInstruction, type Instruction } from "./contract";
 
 const API = "https://www.googleapis.com/drive/v3";
 const params = "supportsAllDrives=true&fields=id,parents,trashed,mimeType,size,sha256Checksum,appProperties";
@@ -28,6 +28,67 @@ export function connectDrive(folderId: string, token: string, signal: AbortSigna
       if (data.size > 32768) throw new Error("指示JSONが大きすぎます。");
       return parseInstruction(JSON.parse(await data.text()));
     },
+    async list(executor: string) {
+      const ids: string[] = [];
+      let pageToken: string | undefined;
+      for (let page = 0; page < 10; page++) {
+        const query = new URLSearchParams({
+          q: `'${folderId}' in parents and trashed = false and mimeType = 'application/json' and name contains 'connect-instruction-'`,
+          fields: "nextPageToken,files(id,name)", orderBy: "modifiedTime desc", pageSize: "100",
+          ...(pageToken ? { pageToken } : {}),
+        });
+        const response = await get("/files?" + query);
+        if (!response.ok) throw new DriveSaveError(response.status);
+        const result = await response.json() as { files?: { id: string; name: string }[]; nextPageToken?: string };
+        ids.push(...(result.files ?? []).filter(item => /^connect-instruction-.*\.json$/.test(item.name)).map(item => item.id));
+        pageToken = result.nextPageToken;
+        if (!pageToken) break;
+      }
+      const entries = new Map<string, { fileId: string; instruction: Instruction }>();
+      const duplicates = new Set<string>();
+      let skipped = 0;
+      for (const id of new Set(ids)) {
+        try {
+          const value = await this.read(id);
+          if (value.executorId !== executor) continue;
+          if (entries.has(value.jobId)) duplicates.add(value.jobId);
+          else entries.set(value.jobId, { fileId: id, instruction: value });
+        } catch (error) {
+          signal.throwIfAborted();
+          if (error instanceof DriveSaveError && (error.status === 401 || error.status === 429 || error.status >= 500)) throw error;
+          skipped++;
+        }
+      }
+      return { jobs: [...entries.values()].filter(value => !duplicates.has(value.instruction.jobId)), skipped: skipped + duplicates.size, partial: !!pageToken };
+    },
+    async downloadAudio(id: string, sha256: string, storageName: string) {
+      const info = await fileInfo(id);
+      const types: Record<string, string> = { "audio/mpeg": "mp3", "audio/wav": "wav", "audio/x-wav": "wav", "audio/wave": "wav" };
+      const ext = info?.mimeType ? types[info.mimeType] : undefined;
+      if (!info || info.trashed || !info.parents?.includes(folderId) || !ext || !Number(info.size) || info.sha256Checksum !== sha256) {
+        throw new Error("Drive音源の権限・形式・SHA-256を確認してください。見えないファイルはPickerで許可できます。");
+      }
+      const dir = await navigator.storage.getDirectory();
+      try {
+        const cached = await (await dir.getFileHandle(storageName)).getFile();
+        if (await blobDigest(cached, signal) === sha256) return new File([cached], "source." + ext, { type: info.mimeType });
+      } catch (error) {
+        if (!(error instanceof DOMException) || error.name !== "NotFoundError") throw error;
+      }
+      const response = await get("/files/" + encodeURIComponent(id) + "?alt=media&supportsAllDrives=true");
+      if (!response.ok) throw new DriveSaveError(response.status);
+      if (!response.body) throw new Error("Drive音源を読み込めません。");
+      const handle = await dir.getFileHandle(storageName, { create: true });
+      try {
+        await response.body.pipeTo(await handle.createWritable(), { signal });
+        const file = await handle.getFile();
+        if (String(file.size) !== info.size || await blobDigest(file, signal) !== sha256) throw new Error("取得した音源のSHA-256が一致しません。");
+        return new File([file], "source." + ext, { type: info.mimeType });
+      } catch (error) {
+        await dir.removeEntry(storageName).catch(() => {});
+        throw error;
+      }
+    },
     async reserve() {
       const response = await get("/files/generateIds?count=1&space=drive&type=files");
       if (!response.ok) throw new DriveSaveError(response.status);
@@ -35,9 +96,9 @@ export function connectDrive(folderId: string, token: string, signal: AbortSigna
       if (!ids?.[0]) throw new Error("DriveファイルIDを予約できません。");
       return ids[0];
     },
-    async save(id: string, jobId: string, key: string, body: Blob, progress: (fraction: number) => void) {
+    async save(id: string, jobId: string, key: string, body: Blob, progress: (fraction: number) => void, publisher: Record<string, string> = {}) {
       const sha256 = await blobDigest(body, signal);
-      const appProperties = { connectJob: jobId, connectOutput: key, sha256 };
+      const appProperties = { connectJob: jobId, connectOutput: key, sha256, ...publisher };
       const verify = (info?: FileInfo) => {
         if (!info || info.id !== id || info.trashed || !info.parents?.includes(folderId) ||
             info.size !== String(body.size) || info.mimeType !== body.type || info.sha256Checksum !== sha256 ||

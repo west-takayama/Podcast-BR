@@ -2,7 +2,7 @@ import { chooseDriveItem, loadDriveLibraries, inspectDriveConfig, requestDriveTo
 import { DriveSaveError, verifyCandidateFolder } from "../../src/lib/driveSave";
 import type { Instruction } from "../../src/modules/connect/contract";
 import { connectDrive } from "../../src/modules/connect/drive";
-import { executorId } from "../../src/modules/connect/journal";
+import { connectStore, executorId, type Journal } from "../../src/modules/connect/journal";
 import { runInstruction } from "../../src/modules/connect/production";
 
 const button = (id: string) => document.getElementById(id) as HTMLButtonElement;
@@ -24,6 +24,9 @@ const folderId = import.meta.env.VITE_CONNECT_FOLDER_ID?.trim() ?? "";
 let connection: Awaited<ReturnType<typeof requestDriveToken>> | undefined;
 let folder = false;
 let instruction: Instruction | undefined;
+let selectedFileId: string | undefined;
+let available: { fileId: string; instruction: Instruction }[] = [];
+const jobs = document.getElementById("jobs") as HTMLSelectElement;
 let controller: AbortController | undefined;
 let device: string | undefined;
 
@@ -46,7 +49,11 @@ function update() {
   button("retry-libraries").hidden = libraries !== "failed";
   button("folder").disabled = dirty || !connection || folder;
   button("instruction").disabled = dirty || !connection || !folder;
-  button("execute").disabled = dirty || !folder || !instruction || instruction.executorId !== device || !source.files?.length;
+  button("refresh-jobs").disabled = dirty || !connection || !folder;
+  jobs.disabled = dirty || !connection || !folder;
+  button("grant-source").hidden = !instruction?.sourceDriveId || instruction.executorId !== device;
+  source.closest("label")!.hidden = !!instruction?.sourceDriveId;
+  button("execute").disabled = dirty || !folder || !instruction || instruction.executorId !== device || (!instruction.sourceDriveId && !source.files?.length);
 }
 
 function token() {
@@ -85,27 +92,67 @@ function on(id: string, action: (signal: AbortSignal) => Promise<void>) {
 on("connect", async signal => {
   connection = await requestDriveToken(config.clientId, false);
   folder = await verifyCandidateFolder(token(), signal, folderId);
-  status(folder ? "接続しました。指示を選べます。" : "PickerでCONNECTフォルダを選択してください。");
+  if (folder) await refreshJobs(signal);
+  else status("PickerでCONNECTフォルダを選択してください。");
 });
 on("folder", async signal => {
   await chooseDriveItem(config, token(), signal, { folder: true, title: "BRIDGE RADIO CONNECTを選択してください。", allowedId: folderId });
   folder = await verifyCandidateFolder(token(), signal, folderId);
-  status(folder ? "指示を選べます。" : "フォルダへのアクセスを確認できません。");
+  if (folder) await refreshJobs(signal);
+  else status("フォルダへのアクセスを確認できません。");
 });
-on("instruction", async signal => {
-  instruction = undefined;
+function showInstruction(value?: Instruction, fileId?: string) {
+  selectedFileId = fileId;
+  instruction = value;
   link.hidden = true;
   const summary = document.getElementById("summary")!;
-  summary.textContent = "";
+  if (!value) summary.textContent = "";
+  else {
+    const { title, description, episodeId, jobId, shorts, feature, captions } = value;
+    summary.textContent = [title, description, `回ID ${episodeId} / ジョブ ${jobId}`,
+      `ショート 最大${shorts}本 / 横長 ${feature ? "あり" : "なし"} / 字幕 ${captions ? "あり" : "なし"}`].join("\n");
+    status(value.executorId !== device ? "他の端末に割り当てられた指示です。"
+      : value.sourceDriveId ? "確認後に制作を開始するとDrive音源を照合します。" : "照合用の配信音源を選択してください。");
+  }
+  update();
+}
+
+async function refreshJobs(signal: AbortSignal) {
+  const list = await connectDrive(folderId, token(), signal).list(device!);
+  const selected = jobs.value;
+  available = list.jobs;
+  const options = await Promise.all(available.map(async ({ instruction: value }) => {
+    const journal = await connectStore<Journal>("episode:" + value.episodeId);
+    const mark = journal?.input.jobId !== value.jobId ? "" : journal.receipt?.saved ? " · 保存済み" : " · 再開可能";
+    return new Option(`${value.title}（${value.jobId}）${mark}`, value.jobId);
+  }));
+  jobs.replaceChildren(new Option("指示を選択", ""), ...options);
+  if (available.some(value => value.instruction.jobId === selected)) jobs.value = selected;
+  // A list refresh does not silently change the instruction the operator reviewed.
+  status(`承認済み指示 ${available.length}件。${list.skipped ? ` 確認対象外 ${list.skipped}件。` : ""}${list.partial ? " 一覧上限に達しました。" : ""} 新規指示が見えない場合はPickerで選んでください。`);
+}
+on("refresh-jobs", refreshJobs);
+jobs.onchange = () => {
+  const selected = available.find(value => value.instruction.jobId === jobs.value);
+  showInstruction(selected?.instruction, selected?.fileId);
+};
+on("instruction", async signal => {
+  showInstruction();
   const id = await chooseDriveItem(config, token(), signal, { folder: false, title: "CONNECTの指示JSONを選択してください。" });
-  instruction = await connectDrive(folderId, token(), signal).read(id);
-  const { title, description, episodeId, jobId, shorts, feature, captions } = instruction;
-  summary.textContent = [title, description, `回ID ${episodeId} / ジョブ ${jobId}`,
-    `ショート 最大${shorts}本 / 横長 ${feature ? "あり" : "なし"} / 字幕 ${captions ? "あり" : "なし"}`].join("\n");
-  status(instruction.executorId === device ? "照合用の配信音源を選択してください。" : "他の端末に割り当てられた指示です。");
+  showInstruction(await connectDrive(folderId, token(), signal).read(id), id);
+});
+on("grant-source", async signal => {
+  await chooseDriveItem(config, token(), signal, { folder: false, allowedId: instruction!.sourceDriveId,
+    title: "指示に指定されたDrive音源を選択してください。", mimeTypes: "audio/mpeg,audio/wav,audio/x-wav,audio/wave" });
+  status("Drive音源を指定しました。制作開始時にハッシュを照合します。");
 });
 on("execute", async signal => {
-  const result = await runInstruction(instruction!, source.files![0], folderId, token(), signal, status);
+  const current = await connectDrive(folderId, token(), signal).read(selectedFileId!);
+  if (JSON.stringify(current) !== JSON.stringify(instruction)) {
+    showInstruction(current, selectedFileId);
+    throw new Error("指示が更新されました。内容を確認してから制作を開始してください。");
+  }
+  const result = await runInstruction(instruction!, instruction!.sourceDriveId ? undefined : source.files?.[0], folderId, token(), signal, status);
   link.href = "https://drive.google.com/open?id=" + encodeURIComponent(result.driveFileId);
   link.hidden = false;
   status("生成・Drive保存が完了しました。配信は未承認です。");
@@ -181,3 +228,9 @@ void executorId().then(id => {
   document.getElementById("executor")!.textContent = id;
   update();
 }).catch(() => { deviceError = true; update(); });
+
+const refreshVisible = () => {
+  if (!document.hidden && folder && !controller && !dirty) button("refresh-jobs").click();
+};
+setInterval(refreshVisible, 60_000);
+document.addEventListener("visibilitychange", refreshVisible);

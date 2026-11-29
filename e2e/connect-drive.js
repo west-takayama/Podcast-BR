@@ -7,6 +7,8 @@ const { tmpdir } = require("node:os");
 const { chromium } = require("playwright");
 
 const origin = process.env.CONNECT_ORIGIN || "http://127.0.0.1:4371";
+const v3 = process.env.CONNECT_V3 === "1";
+const sourceId = "fixture-audio-file";
 const folder = "fixture-connect-folder";
 const hash = bytes => createHash("sha256").update(bytes).digest("hex");
 const answer = value => ({ candidates: [{ content: { parts: [{ text: JSON.stringify(value) }] } }] });
@@ -18,6 +20,7 @@ const answer = value => ({ candidates: [{ content: { parts: [{ text: JSON.string
   const browser = await chromium.launch(require("./browser-options"));
   try {
     assert.equal((await fetch(origin + "/e2e/fixture-aac.ts")).status, 200);
+    assert.equal((await fetch(origin + "/scripts/connect-drive/runner.ts")).status, 200);
     const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
     await page.addInitScript(({ folder }) => {
       localStorage.setItem("studio-drive-public-config", JSON.stringify({
@@ -56,6 +59,9 @@ const answer = value => ({ candidates: [{ content: { parts: [{ text: JSON.string
     let reserve = 0;
     let ambiguous = true;
     let firstId;
+    let downloads = 0;
+    let expire = false;
+    let sourceBytes = readFileSync(path);
     const files = new Map(), uploads = new Map(), generations = [], unexpected = [];
     const cors = {
       "access-control-allow-origin": origin, "access-control-allow-methods": "GET,POST,PUT,OPTIONS",
@@ -72,7 +78,20 @@ const answer = value => ({ candidates: [{ content: { parts: [{ text: JSON.string
         if (!folderGranted) { folderGranted = true; return reply(404, {}); }
         return reply(200, { id: folder, mimeType: "application/vnd.google-apps.folder", capabilities: { canAddChildren: true } });
       }
+      if (url.pathname === "/drive/v3/files") {
+        const q = url.searchParams.get("q") ?? "";
+        if (q.includes("connect-instruction-")) return reply(200, { files: [{ id: "instruction", name: "connect-instruction-fixture.json" }] });
+        return reply(200, { files: q.includes(folder) ? [...files.values()].map(item => item.meta) : [] });
+      }
+      if (url.pathname === "/drive/v3/files/" + sourceId) {
+        if (url.searchParams.has("alt")) {
+          downloads++;
+          return route.fulfill({ status: 200, body: sourceBytes, headers: { ...cors, "content-type": "audio/wav" } });
+        }
+        return reply(200, { id: sourceId, parents: [folder], mimeType: "audio/wav", size: String(sourceBytes.length), sha256Checksum: hash(sourceBytes) });
+      }
       if (url.pathname === "/drive/v3/files/instruction") {
+        if (expire) { expire = false; return reply(401, {}); }
         if (url.searchParams.has("alt")) return reply(200, instruction);
         return reply(200, { id: "instruction", parents: [folder], mimeType: "application/json", size: String(JSON.stringify(instruction).length) });
       }
@@ -88,11 +107,12 @@ const answer = value => ({ candidates: [{ content: { parts: [{ text: JSON.string
         assert.equal(meta.appProperties.sha256, hash(bytes));
         assert.ok(!files.has(id), "must not re-upload a verified file");
         files.set(id, { meta: { ...meta, size: String(bytes.length), sha256Checksum: hash(bytes) }, bytes });
-        if (ambiguous) { ambiguous = false; firstId = id; return reply(503, {}); }
+        if (ambiguous && meta.mimeType === "video/mp4") { ambiguous = false; firstId = id; return reply(503, {}); }
         return reply(200, {});
       }
       const id = url.pathname.split("/").at(-1);
       const file = files.get(id);
+      if (file && url.searchParams.has("alt")) return route.fulfill({ status: 200, body: file.bytes, headers: { ...cors, "content-type": file.meta.mimeType } });
       return file ? reply(200, file.meta) : reply(404, {});
     });
 
@@ -115,7 +135,7 @@ const answer = value => ({ candidates: [{ content: { parts: [{ text: JSON.string
     await page.goto(origin + "/scripts/connect-drive/", { waitUntil: "networkidle" });
     await page.evaluate(() => import("/e2e/fixture-aac.ts"));
     const executorId = await page.locator("#executor").innerText();
-    instruction = { format: "bridge-connect-v2", jobId: "mock-roundtrip", executorId, episodeId: "published-new",
+    instruction = { format: v3 ? "bridge-connect-v3" : "bridge-connect-v2", ...(v3 ? { sourceDriveId: sourceId } : {}), jobId: "mock-roundtrip", executorId, episodeId: "published-new",
       title: "既存タイトル", description: "既存の概要欄を使用", number: "18", sourceSha256: hash(readFileSync(path)),
       shorts: 1, feature: true, captions: true, productionApproved: true };
     if (process.env.CONNECT_DEBUG === "1") {
@@ -126,19 +146,27 @@ const answer = value => ({ candidates: [{ content: { parts: [{ text: JSON.string
     }
     await page.locator("#connect").click();
     await page.locator("#folder").click();
-    await page.locator("#instruction").click();
+    if (v3) await page.locator("#jobs").selectOption(instruction.jobId);
+    else await page.locator("#instruction").click();
     await page.getByText(instruction.description, { exact: false }).waitFor();
-    await page.locator("#source").setInputFiles(path);
+    if (!v3) await page.locator("#source").setInputFiles(path);
     const execute = page.locator("#execute");
     await execute.click();
     await page.getByText(/HTTP 503/).waitFor({ timeout: 60_000 });
     assert.deepEqual(generations, ["clips", "caption"]);
+    if (v3) {
+      expire = true;
+      await execute.click();
+      await page.getByText(/Google認証の有効期限/).waitFor();
+      assert.ok(await execute.isDisabled());
+    }
     await page.reload({ waitUntil: "networkidle" });
     await page.evaluate(() => import("/e2e/fixture-aac.ts"));
     assert.equal(await page.locator("#executor").innerText(), executorId);
     await page.locator("#connect").click();
-    await page.locator("#instruction").click();
-    await page.locator("#source").setInputFiles(path);
+    if (v3) await page.locator("#jobs").selectOption(instruction.jobId);
+    else await page.locator("#instruction").click();
+    if (!v3) await page.locator("#source").setInputFiles(path);
     await execute.click();
     await page.getByText(/生成・Drive保存が完了/).waitFor({ timeout: 60_000 });
     const receipt = JSON.parse([...files.values()].find(item => item.meta.name.endsWith("-result.json")).bytes);
@@ -154,6 +182,15 @@ const answer = value => ({ candidates: [{ content: { parts: [{ text: JSON.string
       const file = join(root, item.role + ".mp4");
       writeFileSync(file, files.get(item.driveFileId).bytes);
       execFileSync("ffmpeg", ["-v", "error", "-xerror", "-i", file, "-f", "null", "-"]);
+      if (v3) {
+        const probe = JSON.parse(execFileSync("ffprobe", ["-v", "error", "-show_streams", "-of", "json", file]));
+        const video = probe.streams.find(stream => stream.codec_type === "video");
+        const audio = probe.streams.find(stream => stream.codec_type === "audio");
+        assert.equal(video.codec_name, "h264");
+        assert.equal(audio.codec_name, "aac");
+        assert.deepEqual([video.width, video.height], item.role === "feature" ? [640, 360] : [720, 1280]);
+        if (item.role === "feature") assert.equal(video.r_frame_rate, "24/1");
+      }
     }
     const otherDeviceRejected = await page.evaluate(async ({ input, folder }) => {
       const { runInstruction } = await import("/src/modules/connect/production.ts");
@@ -164,6 +201,19 @@ const answer = value => ({ candidates: [{ content: { parts: [{ text: JSON.string
       } catch (error) { return error.message.includes("この端末に割り当て"); }
     }, { input: instruction, folder });
     assert.ok(otherDeviceRejected);
+    if (v3) {
+      assert.equal(downloads, 1, "audio must be reused after an ambiguous save and reload");
+      assert.ok(receipt.outputs[0].publisherManifestId);
+      const candidates = await page.evaluate(async () => {
+        const { listCandidates, verifiedVideo } = await import("/src/modules/publisher/drive.ts");
+        const signal = new AbortController().signal;
+        const { candidates } = await listCandidates("fixture-drive", signal);
+        return Promise.all(candidates.map(async item => ({ title: item.title, digest: (await verifiedVideo(item, "fixture-drive", signal)).digest })));
+      });
+      assert.deepEqual(candidates, [{ title: instruction.title, digest: receipt.outputs[0].sha256 }]);
+      const failure = [...files.values()].find(item => item.meta.name.includes("-failure-"));
+      assert.equal(JSON.parse(failure.bytes).reason, "drive-http-503");
+    }
     const before = reserve;
     await execute.click();
     await page.getByText(/生成・Drive保存が完了/).waitFor();
@@ -180,11 +230,14 @@ const answer = value => ({ candidates: [{ content: { parts: [{ text: JSON.string
       const long = join(root, "long.wav");
       execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100", "-t", "125", "-ac", "2", long]);
       const wav = readFileSync(long);
+      sourceBytes = wav;
       assert.ok(wav.length > 16 * 1024 * 1024);
       instruction = { ...instruction, jobId: "mock-long", episodeId: "published-long", sourceSha256: hash(wav), shorts: 0, captions: false };
-      await page.locator("#instruction").click();
-      await page.getByText("mock-long", { exact: false }).waitFor();
-      await page.locator("#source").setInputFiles(long);
+      if (v3) await page.locator("#refresh-jobs").click();
+      if (v3) await page.locator("#jobs").selectOption(instruction.jobId);
+    else await page.locator("#instruction").click();
+      await page.locator("#summary").getByText("mock-long", { exact: false }).waitFor();
+      if (!v3) await page.locator("#source").setInputFiles(long);
       await execute.click();
       await page.getByText(/生成・Drive保存が完了/).waitFor({ timeout: 120_000 });
       const output = [...files.values()].find(item => item.meta.name === "connect-mock-long-feature.mp4");
