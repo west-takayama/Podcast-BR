@@ -48,13 +48,16 @@ async function coverFrame(title: string, number: string, height: VideoResolution
   return canvas;
 }
 
-async function encodeStill(canvas: HTMLCanvasElement, height: VideoResolution) {
-  const width = canvas.width;
-  const unsupported = () => new DOMException("この端末では選択した画質のH.264を書き出せません。", "NotSupportedError");
-  if (typeof VideoEncoder === "undefined" || typeof VideoFrame === "undefined") throw unsupported();
-  const config: VideoEncoderConfig = { codec: "avc1.420028", width, height, bitrate: videoBitrates[height], framerate: fps,
-    latencyMode: "realtime", avc: { format: "avc" } };
-  if (!(await VideoEncoder.isConfigSupported(config)).supported) throw unsupported();
+const frameTimestamp = (index: number) => Math.round(index * 1_000_000 / fps);
+// The muxer uses the original 24 fps grid. Allow encoder timestamp quantization
+// well below one frame interval, while rejecting dropped or reordered frames.
+const timestampToleranceUs = 1_000;
+
+async function encodeStillGop(canvas: HTMLCanvasElement, config: VideoEncoderConfig, signal: AbortSignal) {
+  if (!(await VideoEncoder.isConfigSupported(config)).supported) {
+    throw new DOMException("この端末では選択した画質のH.264を書き出せません。", "NotSupportedError");
+  }
+  signal.throwIfAborted();
   const gop: EncodedPacket[] = [];
   let metadata: EncodedVideoChunkMetadata | undefined;
   let issue: DOMException | undefined;
@@ -64,23 +67,38 @@ async function encodeStill(canvas: HTMLCanvasElement, height: VideoResolution) {
   } });
   try {
     encoder.configure(config);
-    const still = new VideoFrame(canvas, { timestamp: 0 });
-    try {
-      for (let i = 0; i < gopSize; i++) {
-        const timestamp = Math.round(i * 1_000_000 / fps);
-        const duration = Math.round((i + 1) * 1_000_000 / fps) - timestamp;
-        const frame = new VideoFrame(still, { timestamp, duration });
-        try { encoder.encode(frame, { keyFrame: i === 0 }); } finally { frame.close(); }
-      }
-    } finally { still.close(); }
-    await encoder.flush();
+    for (let index = 0; index < gopSize; index++) {
+      signal.throwIfAborted();
+      const timestamp = frameTimestamp(index);
+      const frame = new VideoFrame(canvas, { timestamp, duration: frameTimestamp(index + 1) - timestamp });
+      try { encoder.encode(frame, { keyFrame: index === 0 }); } finally { frame.close(); }
+    }
+    await encoder.flush().catch(error => { throw issue ?? error; });
+    signal.throwIfAborted();
     if (issue) throw issue;
     if (gop.length !== gopSize || gop[0].type !== "key" || !metadata?.decoderConfig ||
-      gop.some((packet, index) => packet.microsecondTimestamp !== Math.round(index * 1_000_000 / fps))) {
-      throw unsupported();
+      gop.some((packet, index) => Math.abs(packet.microsecondTimestamp - frameTimestamp(index)) > timestampToleranceUs)) {
+      throw new DOMException("H.264の書き出しに失敗しました。映像フレームの数、順序、または設定を確認できませんでした。", "NotSupportedError");
     }
     return { gop, metadata };
   } finally { if (encoder.state !== "closed") encoder.close(); }
+}
+
+async function encodeStill(canvas: HTMLCanvasElement, height: VideoResolution, signal: AbortSignal) {
+  if (typeof VideoEncoder === "undefined" || typeof VideoFrame === "undefined") {
+    throw new DOMException("この端末では選択した画質のH.264を書き出せません。", "NotSupportedError");
+  }
+  const config: VideoEncoderConfig = { codec: "avc1.420028", width: canvas.width, height,
+    bitrate: videoBitrates[height], framerate: fps, avc: { format: "avc" } };
+  try {
+    return await encodeStillGop(canvas, { ...config, latencyMode: "realtime" }, signal);
+  } catch (error) {
+    signal.throwIfAborted();
+    if (!(error instanceof DOMException) || !["NotSupportedError", "EncodingError"].includes(error.name)) throw error;
+    // Realtime encoders may drop frames under load. Retry the two-second GOP once
+    // with frame completeness preferred over low latency.
+    return encodeStillGop(canvas, { ...config, latencyMode: "quality" }, signal);
+  }
 }
 
 export async function generateLongVideo(args: {
@@ -108,7 +126,7 @@ export async function generateLongVideo(args: {
     if (!nativeAac) throw new DOMException("このブラウザーはAAC書き出しに対応していません。編集済み音源は保存されています。対応する端末で本編を書き出してください。", "NotSupportedError");
     const duration = await track.computeDuration();
     if (!Number.isFinite(duration) || duration < 1 || duration > 12 * 3600) throw new Error("1秒以上12時間以内の音源を選択してください。");
-    const { gop, metadata } = await encodeStill(await coverFrame(title, number, height, cover), height);
+    const { gop, metadata } = await encodeStill(await coverFrame(title, number, height, cover), height, signal);
     signal.throwIfAborted();
     writer = await handle.createWritable();
     const target = new StreamTarget(new WritableStream({
@@ -123,11 +141,12 @@ export async function generateLongVideo(args: {
     // Reuse a closed baseline AVC GOP. Its first IDR resets references at every boundary.
     let frameIndex = 0;
     const emitFrames = async (until: number) => {
-      while (frameIndex / fps < until) {
+      const endUs = Math.round(until * 1_000_000);
+      while (frameTimestamp(frameIndex) < endUs) {
         signal.throwIfAborted();
         const frame = gop[frameIndex % gopSize];
         const start = frameIndex / fps;
-        const finish = Math.min(until, (frameIndex + 1) / fps);
+        const finish = Math.min(endUs / 1_000_000, (frameIndex + 1) / fps);
         await picture.add(new EncodedPacket(frame.data, frame.type, start, finish - start), frameIndex === 0 ? metadata : undefined);
         frameIndex++;
       }

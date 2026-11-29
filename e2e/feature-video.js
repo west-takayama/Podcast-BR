@@ -3,7 +3,9 @@ const { chromium } = require("playwright");
 const { execFileSync } = require("node:child_process");
 
 const base = process.env.FEATURE_DEV_URL || "http://localhost:4292";
-const audio = execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100", "-t", "4", "-c:a", "libmp3lame", "-f", "mp3", "pipe:1"]);
+const timingTest = process.env.FEATURE_TEST_WEBKIT_TIMING === "1";
+const audio = execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100",
+  "-t", "4", "-f", timingTest ? "wav" : "mp3", "pipe:1"]);
 
 (async () => {
   const browser = await chromium.launch(require("./browser-options"));
@@ -17,8 +19,36 @@ const audio = execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "sine=
     });
     await page.goto(base);
     if (process.env.FEATURE_TEST_CODEC === "1") await page.evaluate(async () => import("/e2e/fixture-aac.ts"));
+    if (timingTest) await page.evaluate(() => {
+      const NativeVideoEncoder = globalThis.VideoEncoder;
+      const modes = [];
+      globalThis.testVideoEncoderModes = modes;
+      globalThis.VideoEncoder = class extends NativeVideoEncoder {
+        constructor(init) {
+          let latencyMode;
+          let emitted = 0;
+          super({ ...init, output(chunk, metadata) {
+            if (latencyMode === "realtime" && ++emitted === 2) return;
+            const data = new Uint8Array(chunk.byteLength);
+            chunk.copyTo(data);
+            init.output(new EncodedVideoChunk({
+              type: chunk.type, timestamp: chunk.timestamp - (chunk.timestamp % 3),
+              duration: chunk.duration ?? undefined, data,
+            }), metadata);
+          } });
+          this.recordMode = mode => { latencyMode = mode; modes.push(mode); };
+        }
+
+        configure(config) {
+          this.recordMode(config.latencyMode);
+          super.configure(config);
+        }
+      };
+    });
     await page.getByRole("button", { name: "音声", exact: true }).click();
-    await page.getByLabel(/完成した本編/).setInputFiles({ name: "edited.mp3", mimeType: "audio/mpeg", buffer: audio });
+    const name = timingTest ? "edited.wav" : "edited.mp3";
+    const mimeType = timingTest ? "audio/wav" : "audio/mpeg";
+    await page.getByLabel(/完成した本編/).setInputFiles({ name, mimeType, buffer: audio });
     await page.getByText("本編を取り込みました。").waitFor();
     await page.getByRole("button", { name: "YouTube本編", exact: true }).click();
     await page.getByText("動画化は未選抜").waitFor();
@@ -49,13 +79,19 @@ const audio = execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "sine=
       const download = page.waitForEvent("download");
       await page.getByRole("button", { name: "編集済み音源をそのまま保存" }).click();
       const backup = await download;
-      assert.equal(backup.suggestedFilename(), "edited.mp3");
+      assert.equal(backup.suggestedFilename(), name);
       assert.deepEqual(require("node:fs").readFileSync(await backup.path()), audio);
       assert.deepEqual(remote, []);
       console.log("OK without native AAC the source remains and no fallback is loaded");
       return;
     }
-    await page.locator("video").waitFor({ timeout: 45_000 });
+    const output = page.locator("video");
+    const codecError = page.getByText(/H\.264を書き出せません|H\.264の書き出しに失敗/);
+    await output.or(codecError).first().waitFor({ timeout: 45_000 });
+    if (await codecError.count()) assert.fail(await codecError.first().textContent());
+    if (timingTest) {
+      assert.deepEqual(await page.evaluate(() => globalThis.testVideoEncoderModes), ["realtime", "quality"]);
+    }
     const symbol = page.getByRole("button", { name: "この本編動画を承認" });
     assert.ok(await symbol.isDisabled());
     if (process.env.FEATURE_SCREENSHOT) await page.screenshot({ path: process.env.FEATURE_SCREENSHOT, fullPage: true });
@@ -69,7 +105,19 @@ const audio = execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "sine=
     await confirmed.waitFor();
     const awaited = page.waitForEvent("download");
     await confirmed.click();
-    assert.equal((await awaited).suggestedFilename(), "BRIDGE-RADIO-42.mp4");
+    const video = await awaited;
+    assert.equal(video.suggestedFilename(), "BRIDGE-RADIO-42.mp4");
+    if (timingTest) {
+      const path = await video.path();
+      const probe = JSON.parse(execFileSync("ffprobe", ["-v", "error", "-show_streams", "-of", "json", path]));
+      const picture = probe.streams.find(stream => stream.codec_type === "video");
+      const sound = probe.streams.find(stream => stream.codec_type === "audio");
+      assert.deepEqual([picture.codec_name, picture.width, picture.height, picture.r_frame_rate, picture.nb_frames],
+        ["h264", 640, 360, "24/1", "96"]);
+      assert.equal(sound.codec_name, "aac");
+      assert.ok(Math.abs(Number(picture.duration) - Number(sound.duration)) < 0.05);
+      execFileSync("ffmpeg", ["-v", "error", "-xerror", "-i", path, "-f", "null", "-"]);
+    }
     await page.getByRole("button", { name: "結果不明を記録" }).click();
     await page.getByText(/要照合・ショートの引き渡し保留/).waitFor();
     await page.getByLabel("YouTube動画IDまたは視聴URL").fill("MockVideo01");
