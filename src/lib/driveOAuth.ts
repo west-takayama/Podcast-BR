@@ -56,7 +56,7 @@ type Google = {
   accounts: { oauth2: { initTokenClient(config: TokenConfig): TokenClient } };
   picker: {
     DocsView: new (id: string) => PickerView;
-    ViewId: { FOLDERS: string };
+    ViewId: { FOLDERS: string; DOCS: string };
     PickerBuilder: new () => PickerBuilder;
     Action: { PICKED: string; CANCEL: string; ERROR?: string };
   };
@@ -111,13 +111,15 @@ export function requestDriveToken(clientId: string, selectAccount = false): Prom
   });
 }
 
-export function chooseCandidateFolder(config: DriveConfig, token: string, signal: AbortSignal): Promise<void> {
+export function chooseDriveItem(config: DriveConfig, token: string, signal: AbortSignal, options: {
+  folder: boolean; title: string; allowedId?: string;
+}): Promise<string> {
   return new Promise((resolve, reject) => {
     signal.throwIfAborted();
     const api = globals.google?.picker;
     if (!api) { reject(new Error("Google Pickerが準備できていません。")); return; }
-    const view = new api.DocsView(api.ViewId.FOLDERS).setIncludeFolders(true)
-      .setSelectFolderEnabled(true).setMimeTypes("application/vnd.google-apps.folder");
+    const view = new api.DocsView(options.folder ? api.ViewId.FOLDERS : api.ViewId.DOCS).setIncludeFolders(true)
+      .setSelectFolderEnabled(options.folder).setMimeTypes(options.folder ? "application/vnd.google-apps.folder" : "application/json");
     const abort = () => { finish(); reject(new DOMException("中断しました", "AbortError")); };
     const finish = () => {
       signal.removeEventListener("abort", abort);
@@ -126,7 +128,7 @@ export function chooseCandidateFolder(config: DriveConfig, token: string, signal
     };
     const picker = new api.PickerBuilder()
       .addView(view).setOAuthToken(token).setDeveloperKey(config.pickerKey).setAppId(config.project)
-      .setOrigin(location.origin).setTitle("01_投稿候補 を選択してください")
+      .setOrigin(location.origin).setTitle(options.title)
       .setCallback(data => {
         if (data.action === api.Action.CANCEL) { abort(); return; }
         if (api.Action.ERROR && data.action === api.Action.ERROR) {
@@ -134,10 +136,17 @@ export function chooseCandidateFolder(config: DriveConfig, token: string, signal
         }
         if (data.action !== api.Action.PICKED) return;
         finish();
-        if (data.docs?.length === 1 && data.docs[0].id === CANDIDATE_FOLDER_ID) resolve();
-        else reject(new Error("指定の「01_投稿候補」フォルダを選択してください。"));
+        const id = data.docs?.length === 1 ? data.docs[0].id : undefined;
+        if (id && (!options.allowedId || id === options.allowedId)) resolve(id);
+        else reject(new Error(options.title));
       }).build();
     signal.addEventListener("abort", abort, { once: true });
     picker.setVisible(true);
+  });
+}
+
+export async function chooseCandidateFolder(config: DriveConfig, token: string, signal: AbortSignal): Promise<void> {
+  await chooseDriveItem(config, token, signal, {
+    folder: true, title: "指定の「01_投稿候補」フォルダを選択してください。", allowedId: CANDIDATE_FOLDER_ID,
   });
 }
