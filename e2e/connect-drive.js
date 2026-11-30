@@ -170,6 +170,16 @@ const answer = value => ({ candidates: [{ content: { parts: [{ text: JSON.string
       sourceDenied = false;
       ambiguous = false;
       const base = { ...instruction, format: "bridge-connect-v4" };
+      const validation = await page.evaluate(async base => {
+        const { parseInstruction } = await import("/src/modules/connect/contract.ts");
+        return [
+          { outputs: {} }, { outputs: { shorts: 4 } }, { outputs: { title: "true" } },
+          { outputs: { shorts: 2 }, shortRanges: [{ startMs: 0, endMs: 5000 }, { startMs: 3000, endMs: 7000 }] },
+        ].every(options => {
+          try { parseInstruction({ ...base, ...options }); return false; } catch { return true; }
+        });
+      }, base);
+      assert.equal(validation, true);
       await page.locator("#connect").click();
       await page.locator("#folder").click();
       const cases = [
@@ -186,7 +196,9 @@ const answer = value => ({ candidates: [{ content: { parts: [{ text: JSON.string
         await page.locator("#instruction").click();
         await page.getByText(/制作プリセット/).waitFor();
         await page.locator("#execute").click();
-        await page.getByText(/生成・Drive保存が完了/).waitFor({ timeout: 60_000 });
+        await page.getByText(/生成・Drive保存が完了/).waitFor({ timeout: 60_000 }).catch(async error => {
+          throw new Error(`Direction case ${i}: ${await page.locator("#status").innerText()}`, { cause: error });
+        });
         const result = JSON.parse([...files.values()].find(item => item.meta.name === `connect-${instruction.jobId}-result.json`).bytes);
         assert.deepEqual(result.outputs.map(output => output.role), roles);
         assert.deepEqual(generations.slice(offset), expected);
@@ -195,6 +207,14 @@ const answer = value => ({ candidates: [{ content: { parts: [{ text: JSON.string
         assert.equal(fullSourceUploads - uploadOffset, uploads, "full-source audio uploaded at most once");
         if (!expected.length) assert.equal(result.usage.estimatedApiYen, 0);
         assert.equal(result.publication, "approval-required");
+        if (options.shortTheme) assert.equal(result.shortfall, 2);
+        if (options.outputs?.mp3) {
+          const existing = reserve;
+          await page.locator("#execute").click();
+          await page.getByText(/生成・Drive保存が完了/).waitFor();
+          assert.equal(reserve, existing);
+          assert.equal(geminiRequests, requestOffset);
+        }
         if (options.shortRanges) {
           const manifest = JSON.parse(files.get(result.outputs[0].publisherManifestId).bytes);
           assert.deepEqual(manifest.range, options.shortRanges[0]);
