@@ -2,6 +2,7 @@ import { parseShortParent } from "../video/feature";
 import { blobDigest, CANDIDATE_FOLDER_ID, DriveSaveError, versionIdentity } from "../../lib/driveSave";
 import type { Candidate } from "./model";
 
+const connectFolder = import.meta.env?.VITE_CONNECT_FOLDER_ID as string | undefined;
 const endpoint = "https://www.googleapis.com/drive/v3/files";
 const driveId = /^[\w-]{1,200}$/;
 const digest = /^[a-f0-9]{64}$/;
@@ -17,7 +18,7 @@ async function read(url: string | URL, token: string, signal: AbortSignal) {
 type FileInfo = { id: string; name: string; mimeType: string; parents?: string[]; trashed?: boolean; createdTime?: string;
   appProperties?: { candidateId?: string; versionId?: string; studioRole?: string } };
 
-export function parseCandidate(manifest: unknown, file: FileInfo, movie: FileInfo): Candidate {
+export function parseCandidate(manifest: unknown, file: FileInfo, movie: FileInfo, folderId = CANDIDATE_FOLDER_ID): Candidate {
   if (!manifest || typeof manifest !== "object") throw new Error("投稿情報を読めません。");
   const value = manifest as Record<string, unknown>;
   const video = value.video as { driveFileId?: unknown } | undefined;
@@ -25,7 +26,7 @@ export function parseCandidate(manifest: unknown, file: FileInfo, movie: FileInf
   const candidateId = file.appProperties?.candidateId ?? "";
   const versionId = file.appProperties?.versionId ?? "";
   if (!digest.test(candidateId) || !digest.test(versionId) || !driveId.test(movie.id) || !driveId.test(file.id) ||
-    file.appProperties?.studioRole !== "manifest" || file.mimeType !== "application/json" || !file.parents?.includes(CANDIDATE_FOLDER_ID) || !movie.parents?.includes(CANDIDATE_FOLDER_ID) || file.trashed || movie.trashed ||
+    file.appProperties?.studioRole !== "manifest" || file.mimeType !== "application/json" || !file.parents?.includes(folderId) || !movie.parents?.includes(folderId) || file.trashed || movie.trashed ||
     movie.appProperties?.candidateId !== candidateId || movie.appProperties?.versionId !== versionId ||
     movie.appProperties?.studioRole !== "video" || !["video/mp4", "video/webm"].includes(movie.mimeType) ||
     value.schemaVersion !== 2 || value.status !== "pending_owner_approval" ||
@@ -36,13 +37,13 @@ export function parseCandidate(manifest: unknown, file: FileInfo, movie: FileInf
     typeof range.endMs !== "number" || !Number.isSafeInteger(range.endMs) || range.endMs <= range.startMs) {
     throw new Error("Driveの動画と投稿情報の対応を確認できません。");
   }
-  return { candidateId, versionId, manifestId: file.id, videoId: movie.id, title: value.title, description: value.description,
+  return { ...(folderId === CANDIDATE_FOLDER_ID ? {} : { folderId }), candidateId, versionId, manifestId: file.id, videoId: movie.id, title: value.title, description: value.description,
     hashtags: value.hashtags, parent: parseShortParent(value.parent), filename: movie.name, mime: movie.mimeType, startMs: range.startMs, endMs: range.endMs };
 }
 
-export async function listCandidates(token: string, signal: AbortSignal) {
+async function listFolder(token: string, signal: AbortSignal, folderId: string) {
   const url = new URL(endpoint);
-  url.search = new URLSearchParams({ q: `'${CANDIDATE_FOLDER_ID}' in parents and trashed = false`, fields: `nextPageToken,files(${fields})`,
+  url.search = new URLSearchParams({ q: `'${folderId}' in parents and trashed = false`, fields: `nextPageToken,files(${fields})`,
     supportsAllDrives: "true", includeItemsFromAllDrives: "true", pageSize: "100" }).toString();
   const files: FileInfo[] = [];
   do {
@@ -66,9 +67,26 @@ export async function listCandidates(token: string, signal: AbortSignal) {
     const movie = group.find(file => file.appProperties?.studioRole === "video");
     if (group.length !== 2 || !manifest || !movie || !driveId.test(manifest.id)) { skipped++; continue; }
     const response = await read(media(manifest.id), token, signal);
-    try { result.push(parseCandidate(await response.json(), manifest, movie)); } catch { skipped++; }
+    try { result.push(parseCandidate(await response.json(), manifest, movie, folderId)); } catch { skipped++; }
   }
   return { candidates: result, skipped };
+}
+
+export async function listCandidates(token: string, signal: AbortSignal) {
+  if (!connectFolder || !driveId.test(connectFolder) || connectFolder === CANDIDATE_FOLDER_ID) return listFolder(token, signal, CANDIDATE_FOLDER_ID);
+  const original = await listFolder(token, signal, CANDIDATE_FOLDER_ID).catch(error => {
+    if (error instanceof DriveSaveError && [403, 404].includes(error.status)) return { candidates: [], skipped: 0 };
+    throw error;
+  });
+  try {
+    const connected = await listFolder(token, signal, connectFolder);
+    const candidates = new Map([...original.candidates, ...connected.candidates].map(candidate =>
+      [candidate.candidateId + ":" + candidate.versionId, candidate]));
+    return { candidates: [...candidates.values()], skipped: original.skipped + connected.skipped };
+  } catch (error) {
+    if (error instanceof DriveSaveError && [403, 404].includes(error.status)) return original;
+    throw error;
+  }
 }
 
 export async function verifiedVideo(candidate: Candidate, token: string, signal: AbortSignal) {
@@ -78,7 +96,8 @@ export async function verifiedVideo(candidate: Candidate, token: string, signal:
   const [manifest, movie, metadata] = await Promise.all([
     info(candidate.manifestId), info(candidate.videoId), read(media(candidate.manifestId), token, signal).then(response => response.json()),
   ]);
-  const live = parseCandidate(metadata, manifest, movie);
+  if (candidate.folderId && candidate.folderId !== connectFolder) throw new Error("CONNECTの保存先を確認してください。");
+  const live = parseCandidate(metadata, manifest, movie, candidate.folderId);
   if (JSON.stringify(live) !== JSON.stringify(candidate)) throw new Error("投稿情報が変わりました。再取得して承認してください。");
   const response = await read(media(candidate.videoId), token, signal);
   const downloaded = await response.blob();

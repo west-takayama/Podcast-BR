@@ -90,14 +90,14 @@ async function driveFetch(path: string, token: string, signal?: AbortSignal) {
   return fetch(path, { headers: { Authorization: `Bearer ${token}` }, signal, cache: "no-store" });
 }
 
-export async function verifyCandidateFolder(token: string, signal?: AbortSignal) {
-  const url = new URL(`${DRIVE}/files/${CANDIDATE_FOLDER_ID}`);
+export async function verifyCandidateFolder(token: string, signal?: AbortSignal, folderId = CANDIDATE_FOLDER_ID) {
+  const url = new URL(`${DRIVE}/files/${encodeURIComponent(folderId)}`);
   url.search = new URLSearchParams({ fields: "id,mimeType,trashed,capabilities(canAddChildren)", supportsAllDrives: "true" }).toString();
   const res = await driveFetch(url.toString(), token, signal);
   if (res.status === 404) return false; // Folder not granted to this drive.file app yet.
   if (!res.ok) throw new DriveSaveError(res.status);
   const folder: DriveFile = await res.json();
-  if (folder.id !== CANDIDATE_FOLDER_ID || folder.mimeType !== "application/vnd.google-apps.folder" ||
+  if (folder.id !== folderId || folder.mimeType !== "application/vnd.google-apps.folder" ||
       folder.trashed || !folder.capabilities?.canAddChildren) {
     throw new DriveSaveError(403, "指定フォルダに保存できるGoogleアカウントで接続してください。");
   }
@@ -233,14 +233,19 @@ async function verifyUploaded(token: string, id: string, key: VersionKey, role: 
 
 async function upload(token: string, id: string, key: VersionKey, role: Role, name: string, body: Blob,
   signal: AbortSignal, progress: (fraction: number) => void) {
+  await uploadDriveBlob(token, { id, name, parents: [CANDIDATE_FOLDER_ID], appProperties: { ...key, studioRole: role } },
+    body, signal, progress);
+  return verifyUploaded(token, id, key, role, signal);
+}
+
+export async function uploadDriveBlob(token: string, metadata: {
+  id: string; name: string; parents: string[]; appProperties: Record<string, string>;
+}, body: Blob, signal: AbortSignal, progress: (fraction: number) => void) {
   const res = await fetch(`${UPLOAD}?uploadType=resumable&supportsAllDrives=true`, {
     method: "POST",
     headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json",
       "X-Upload-Content-Type": body.type, "X-Upload-Content-Length": String(body.size) },
-    body: JSON.stringify({
-      id, name, mimeType: body.type, parents: [CANDIDATE_FOLDER_ID],
-      appProperties: { ...key, studioRole: role },
-    }),
+    body: JSON.stringify({ ...metadata, mimeType: body.type }),
     signal,
   });
   if (res.status !== 409) {
@@ -255,7 +260,6 @@ async function upload(token: string, id: string, key: VersionKey, role: Role, na
     const status = await putUpload(url.toString(), token, body, signal, progress);
     if (![200, 201, 409].includes(status)) throw new DriveSaveError(status);
   }
-  return verifyUploaded(token, id, key, role, signal);
 }
 
 export async function saveShortToDrive(options: {

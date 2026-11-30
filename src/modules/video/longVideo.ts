@@ -121,7 +121,10 @@ export async function generateLongVideo(args: {
     if (!track || !await track.canDecode()) throw new Error("編集済みのMP3またはWAVを読み込めません。");
     const [channels, sampleRate] = await Promise.all([track.getNumberOfChannels(), track.getSampleRate()]);
     const bitrate = channels > 1 ? 160000 : 96000;
-    const audioConfig = { numberOfChannels: channels, sampleRate, bitrate };
+    // Mediabunny selects HE-AAC (SBR) at 24 kHz and below. Use AAC-LC
+    // for these inputs while preserving the normal-rate path and channels.
+    const outputSampleRate = sampleRate <= 24_000 ? 48_000 : sampleRate;
+    const audioConfig = { numberOfChannels: channels, sampleRate: outputSampleRate, bitrate };
     const nativeAac = await canEncodeAudio("aac", audioConfig);
     if (!nativeAac) throw new DOMException("このブラウザーはAAC書き出しに対応していません。編集済み音源は保存されています。対応する端末で本編を書き出してください。", "NotSupportedError");
     const duration = await track.computeDuration();
@@ -133,7 +136,8 @@ export async function generateLongVideo(args: {
       write: chunk => writer!.write({ type: "write", position: chunk.position, data: chunk.data }),
     }));
     const output = new Output({ format: new Mp4OutputFormat({ fastStart: false }), target });
-    const sound = new AudioSampleSource({ codec: "aac", bitrate });
+    const sound = new AudioSampleSource({ codec: "aac", bitrate,
+      transform: outputSampleRate === sampleRate ? undefined : { sampleRate: outputSampleRate } });
     const picture = new EncodedVideoPacketSource("avc");
     output.addAudioTrack(sound);
     output.addVideoTrack(picture);

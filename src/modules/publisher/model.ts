@@ -14,7 +14,7 @@ export function fromJst(value: string) {
 export const monthOf = (at: number) => localDate(at).slice(0, 7);
 export type Candidate = {
   candidateId: string; versionId: string; videoId: string; manifestId: string; filename: string; mime: string;
-  parent?: ShortParent;
+  parent?: ShortParent; folderId?: string;
   title: string; description: string; hashtags: string[]; startMs: number; endMs: number;
 };
 export type Visibility = "public" | "private" | "SELF_ONLY" | "draft";

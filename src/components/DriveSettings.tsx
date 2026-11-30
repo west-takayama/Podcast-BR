@@ -29,12 +29,12 @@ export default function DriveSettings({ focusHeading }: { focusHeading: boolean 
   }, []);
 
   const saveConfig = (next?: DriveConfig) => {
-    if (!next) setDraft(emptyDriveConfig);
     try {
       applyConfig(next);
-      setStatus(next ? "Google接続設定を保存しました。" : "Google接続設定を消去しました。");
-    } catch {
-      setStatus("ブラウザのサイトデータ設定を確認してください。接続設定を端末に書き込めませんでした。");
+      if (!next) setDraft(emptyDriveConfig);
+      setStatus(next ? "Google接続設定を保存し、読み戻しを確認しました。" : "Google接続設定を消去しました。");
+    } catch (error) {
+      setStatus(messageOf(error));
     }
   };
 
@@ -101,6 +101,7 @@ export default function DriveSettings({ focusHeading }: { focusHeading: boolean 
         <label>Picker用ブラウザ制限キー<input type="text" autoCapitalize="none" spellCheck={false} value={draft.pickerKey} autoComplete="off" onChange={e => setDraft({ ...draft, pickerKey: e.target.value.trim() })} /></label>
         <a href="https://console.cloud.google.com/apis/credentials" target="_blank" rel="noreferrer">Picker用ブラウザ制限キーの取得先</a>
         <button type="button" disabled={!validDriveConfig(draft)} onClick={() => saveConfig(draft)}>Google接続設定を保存</button>
+        {!validDriveConfig(draft) && <p>保存できる形式は、末尾が .apps.googleusercontent.com のID、数字のみのプロジェクト番号、Picker用キーです。</p>}
         {valid && <button type="button" onClick={() => saveConfig()}>接続設定を消去</button>}
         {librariesReady && valid && <button type="button" onClick={() => void connect(true)}>Googleアカウントを選ぶ</button>}
         {connection && <button type="button" onClick={() => { setConnection(undefined); setStatus(""); }}>Googleとの接続を解除</button>}

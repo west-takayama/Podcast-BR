@@ -4,7 +4,8 @@ const { execFileSync } = require("node:child_process");
 
 const base = process.env.FEATURE_DEV_URL || "http://localhost:4292";
 const timingTest = process.env.FEATURE_TEST_WEBKIT_TIMING === "1";
-const audio = execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100",
+const inputRate = process.env.FEATURE_TEST_LOW_RATE === "1" ? 24000 : 44100;
+const audio = execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", `sine=frequency=440:sample_rate=${inputRate}`,
   "-t", "4", "-f", timingTest ? "wav" : "mp3", "pipe:1"]);
 
 (async () => {
@@ -115,6 +116,7 @@ const audio = execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "sine=
       assert.deepEqual([picture.codec_name, picture.width, picture.height, picture.r_frame_rate, picture.nb_frames],
         ["h264", 640, 360, "24/1", "96"]);
       assert.equal(sound.codec_name, "aac");
+      assert.deepEqual([sound.profile, sound.sample_rate, sound.channels], ["LC", inputRate === 24000 ? "48000" : "44100", 1]);
       assert.ok(Math.abs(Number(picture.duration) - Number(sound.duration)) < 0.05);
       execFileSync("ffmpeg", ["-v", "error", "-xerror", "-i", path, "-f", "null", "-"]);
     }
