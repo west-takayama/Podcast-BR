@@ -21,13 +21,14 @@ jobs:
       - run: npm test
       - run: npm run build && node scripts/check-public-build.mjs
       - run: sudo apt-get update && sudo apt-get install -y ffmpeg
-      - run: npx playwright install --with-deps chromium
       - name: Verify directed and legacy Drive jobs using mocks
         env:
+          E2E_CHROMIUM: /usr/bin/google-chrome
           CONNECT_E2E: "1"
           VITE_CONNECT_FOLDER_ID: fixture-connect-folder
           CONNECT_ORIGIN: http://127.0.0.1:4375
         run: |
+          "$E2E_CHROMIUM" --version
           npm run dev -- --mode private --host 127.0.0.1 --port 4375 --strictPort &
           server=$!
           trap 'kill "$server" 2>/dev/null || true' EXIT
