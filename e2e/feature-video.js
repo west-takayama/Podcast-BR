@@ -1,13 +1,24 @@
 const assert = require("node:assert/strict");
 const { chromium } = require("playwright");
 const { execFileSync } = require("node:child_process");
+const { mkdtempSync, readFileSync, rmSync } = require("node:fs");
+const { tmpdir } = require("node:os");
+const { join } = require("node:path");
 
 const base = process.env.FEATURE_DEV_URL || "http://localhost:4292";
 const bgmTest = process.env.FEATURE_TEST_BGM === "1";
 const timingTest = process.env.FEATURE_TEST_WEBKIT_TIMING === "1";
 const inputRate = process.env.FEATURE_TEST_LOW_RATE === "1" ? 24000 : 44100;
-const audio = execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", `sine=frequency=440:sample_rate=${inputRate}`,
-  "-t", "4", "-f", timingTest ? "wav" : "mp3", "pipe:1"]);
+function makeFixture() {
+  const temporary = mkdtempSync(join(tmpdir(), "feature-video-fixture-"));
+  try {
+    const name = join(temporary, timingTest ? "edited.wav" : "edited.mp3");
+    execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", `sine=frequency=440:sample_rate=${inputRate}`,
+      "-t", "4", name]);
+    return readFileSync(name);
+  } finally { rmSync(temporary, { recursive: true, force: true }); }
+}
+const audio = makeFixture();
 
 (async () => {
   const browser = await chromium.launch(require("./browser-options"));
