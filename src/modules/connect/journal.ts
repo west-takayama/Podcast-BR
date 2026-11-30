@@ -1,16 +1,22 @@
 import type { Instruction } from "./contract";
 import type { FailureDetail } from "./failure";
 import type { DisplayCue } from "../../lib/video/captionAlignment";
-import type { Clip } from "../../lib/gemini";
+import type { Clip, UploadedAudio } from "../../lib/gemini";
 
 export type SavedOutput = { driveFileId: string; sha256: string; bytes: number; mime: string };
 type Output = { id: string; body?: Blob; captions?: DisplayCue[]; opfs?: string; saved?: SavedOutput; elapsedMs?: number; manifestId?: string; manifest?: SavedOutput; publisher?: { candidateId: string; versionId: string; startMs: number; endMs: number } };
 export type Journal = {
   usageId?: string;
+  aiAudio?: UploadedAudio;
+  copy?: { title?: string; description?: string; social?: string };
   legacyUsageIncomplete?: boolean;
   input: Instruction; folderId: string; startedAt?: number; pendingFailure?: { id?: string; detail: FailureDetail; body?: Blob }; startReport?: { id: string; body: Blob; saved?: SavedOutput }; clips?: Clip[]; outputs: Record<string, Output>;
   receipt?: { id: string; body: Blob; saved?: SavedOutput };
 };
+
+export function instructionJournalKey(input: Instruction) {
+  return input.direction ? "direction:" + input.jobId : "episode:" + input.episodeId;
+}
 
 export async function connectStore<T>(key: string, value?: T): Promise<T | undefined> {
   const db = await new Promise<IDBDatabase>((resolve, reject) => {

@@ -1,7 +1,7 @@
 import { DriveSaveError } from "../../lib/driveSave";
 
 export type ConnectStage = "journal" | "source-access" | "source-download" | "source-storage" | "source-hash" |
-  "source-decode" | "candidate-audio" | "gemini-candidates" | "caption-audio" | "gemini-captions" |
+  "source-decode" | "gemini-upload" | "gemini-copy" | "mp3-render" | "candidate-audio" | "gemini-candidates" | "caption-audio" | "gemini-captions" |
   "caption-alignment" | "mp4-capability" | "mp4-render" | "drive-save" | "publisher-save" | "result-save";
 
 export class ConnectFailure extends Error {

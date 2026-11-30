@@ -7,7 +7,8 @@ const { tmpdir } = require("node:os");
 const { chromium } = require("playwright");
 
 const origin = process.env.CONNECT_ORIGIN || "http://127.0.0.1:4371";
-const v3 = process.env.CONNECT_V3 === "1";
+const directed = process.env.CONNECT_DIRECTION === "1";
+const v3 = directed || process.env.CONNECT_V3 === "1";
 const sourceId = "fixture-audio-file";
 const folder = "fixture-connect-folder";
 const hash = bytes => createHash("sha256").update(bytes).digest("hex");
@@ -64,6 +65,7 @@ const answer = value => ({ candidates: [{ content: { parts: [{ text: JSON.string
     let sourceDenied = v3;
     let readReport = 0;
     let geminiRequests = 0;
+    let fullSourceUploads = 0;
     let sourceBytes = readFileSync(path);
     const files = new Map(), uploads = new Map(), generations = [], unexpected = [];
     const cors = {
@@ -129,11 +131,24 @@ const answer = value => ({ candidates: [{ content: { parts: [{ text: JSON.string
     await page.route("**/generativelanguage.googleapis.com/**", route => {
       const req = route.request();
       geminiRequests++;
-      if (req.url().includes("/upload/")) return route.fulfill({ json: { file: { name: "files/mock", uri: "https://example.invalid/audio", state: "ACTIVE" } } });
+      if (req.url().includes("/upload/")) {
+        if (req.headers()["content-type"] === "audio/mpeg") fullSourceUploads++;
+        return route.fulfill({ json: { file: { name: "files/mock", uri: "https://example.invalid/audio", state: "ACTIVE" } } });
+      }
       if (req.url().includes(":generateContent")) {
         const prompt = req.postDataJSON().contents[0].parts.at(-1).text;
         assert.ok(!prompt.includes("Spotify掲載用"));
+        if (prompt.includes("指定のキーだけ")) {
+          const fields = JSON.parse(prompt.split("指定: ")[1].split("\n")[0]);
+          generations.push("copy:" + Object.keys(fields).join(","));
+          return route.fulfill({ json: { ...answer(Object.fromEntries(Object.keys(fields).map(key => [key, "模擬 " + key]))),
+            usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 20 } } });
+        }
         const captions = prompt.includes("segments");
+        if (directed && !captions) {
+          assert.match(prompt, /SNS投稿文・ハッシュタグは生成しない/);
+          if (instruction.shortTheme) assert.ok(prompt.includes(instruction.shortTheme));
+        }
         generations.push(captions ? "caption" : "clips");
         return route.fulfill({ json: { ...answer(captions
           ? { segments: [{ startMs: 0, endMs: 900, speaker: "A", text: "合成での字幕", emphasis: [], needsReview: false }] }
@@ -151,6 +166,74 @@ const answer = value => ({ candidates: [{ content: { parts: [{ text: JSON.string
     instruction = { format: v3 ? "bridge-connect-v3" : "bridge-connect-v2", ...(v3 ? { sourceDriveId: sourceId } : {}), jobId: "mock-roundtrip", executorId, episodeId: "published-new",
       title: "既存タイトル", description: "既存の概要欄を使用", number: "18", sourceSha256: hash(readFileSync(path)),
       shorts: 1, feature: true, captions: true, productionApproved: true };
+    if (directed) {
+      sourceDenied = false;
+      ambiguous = false;
+      const base = { ...instruction, format: "bridge-connect-v4" };
+      const validation = await page.evaluate(async base => {
+        const { parseInstruction } = await import("/src/modules/connect/contract.ts");
+        return [
+          { outputs: {} }, { outputs: { shorts: 4 } }, { outputs: { title: "true" } },
+          { outputs: { shorts: 2 }, shortRanges: [{ startMs: 0, endMs: 5000 }, { startMs: 3000, endMs: 7000 }] },
+        ].every(options => {
+          try { parseInstruction({ ...base, ...options }); return false; } catch { return true; }
+        });
+      }, base);
+      assert.equal(validation, true);
+      await page.locator("#connect").click();
+      await page.locator("#folder").click();
+      const cases = [
+        [{}, ["mp3"], ["copy:title,description"], ["title", "description"], 1],
+        [{ preset: "enhanced" }, ["short-1", "mp3"], ["clips", "copy:title,description,social", "caption"], ["title", "description", "social"], 1],
+        [{ preset: "focus", shortTheme: "合成エピソード" }, ["short-1", "feature", "mp3"], ["clips", "copy:title,description,social", "caption"], ["title", "description", "social"], 1],
+        [{ preset: "focus", outputs: { mp3: true } }, ["mp3"], [], [], 0],
+        [{ outputs: { title: true } }, [], ["copy:title"], ["title"], 1],
+        [{ outputs: { shorts: 1 }, shortRanges: [{ startMs: 250, endMs: 4250 }] }, ["short-1"], ["caption"], [], 0],
+      ];
+      for (const [i, [options, roles, expected, copy, uploads]] of cases.entries()) {
+        instruction = { ...base, ...options, jobId: "direction-" + i };
+        const offset = generations.length, requestOffset = geminiRequests, uploadOffset = fullSourceUploads;
+        const executeJob = () => page.evaluate(async ({ raw, folder }) => {
+          const { parseInstruction } = await import("/src/modules/connect/contract.ts");
+          const { runInstruction } = await import("/src/modules/connect/production.ts");
+          return runInstruction(parseInstruction(raw), undefined, folder, "fixture-drive", new AbortController().signal, () => {});
+        }, { raw: instruction, folder });
+        if (i === 0) {
+          await page.locator("#instruction").click();
+          await page.locator("#summary").filter({ hasText: "ジョブ " + instruction.jobId }).waitFor();
+          await page.locator("#execute:enabled").evaluate(button => button.click());
+          await page.getByText(/生成・Drive保存が完了/).waitFor({ timeout: 60_000 });
+        } else {
+          await executeJob();
+        }
+        const result = JSON.parse([...files.values()].find(item => item.meta.name === `connect-${instruction.jobId}-result.json`).bytes);
+        assert.deepEqual(result.outputs.map(output => output.role), roles);
+        assert.deepEqual(generations.slice(offset), expected);
+        assert.deepEqual(Object.keys(result.generatedCopy), copy);
+        assert.equal(result.usage.geminiRequestsRecorded, geminiRequests - requestOffset);
+        assert.equal(fullSourceUploads - uploadOffset, uploads, "full-source audio uploaded at most once");
+        if (!expected.length) assert.equal(result.usage.estimatedApiYen, 0);
+        assert.equal(result.publication, "approval-required");
+        if (options.shortTheme) assert.equal(result.shortfall, 2);
+        if (options.outputs?.mp3) {
+          const existing = reserve;
+          await executeJob();
+          assert.equal(reserve, existing);
+          assert.equal(geminiRequests, requestOffset);
+        }
+        if (options.shortRanges) {
+          const manifest = JSON.parse(files.get(result.outputs[0].publisherManifestId).bytes);
+          assert.deepEqual(manifest.range, options.shortRanges[0]);
+        }
+        for (const output of result.outputs) {
+          const file = join(root, output.role + (output.role === "mp3" ? ".mp3" : ".mp4"));
+          writeFileSync(file, files.get(output.driveFileId).bytes);
+          execFileSync("ffmpeg", ["-v", "error", "-xerror", "-i", file, "-f", "null", "-"]);
+        }
+      }
+      console.log("OK CONNECT v4 normal, enhanced, focus, explicit MP3/title/fixed cuts, usage and approvals");
+      return;
+    }
     if (process.env.CONNECT_DEBUG === "1") {
       page.on("console", message => console.log(message.text()));
       await page.exposeFunction("debugConnectStatus", value => console.log("STATUS", value));

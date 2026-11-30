@@ -176,7 +176,7 @@ export function connectDrive(folderId: string, token: string, signal: AbortSigna
       const existing = await fileInfo(id);
       if (existing) verify(existing);
       else {
-        const ext = body.type === "application/json" ? "json" : body.type === "video/webm" ? "webm" : "mp4";
+        const ext = body.type === "application/json" ? "json" : body.type === "video/webm" ? "webm" : body.type === "audio/mpeg" ? "mp3" : "mp4";
         await uploadDriveBlob(token, { id, name: `connect-${jobId}-${key}.${ext}`, parents: [folderId], appProperties },
           body, signal, progress);
         verify(await fileInfo(id));

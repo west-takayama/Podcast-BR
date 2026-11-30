@@ -564,10 +564,13 @@ export async function findClips(opts: {
   onUploaded?: (audio: UploadedAudio) => void;
   onEpisodeFacts?: (facts: string[]) => void;
   signal?: AbortSignal;
+  shortTheme?: string;
+  includeSocial?: boolean;
+  strictCandidates?: boolean;
 }): Promise<Clip[]> {
   const {
     apiKey, model, mp3, audio, durationSec, episodeId,
-    onStatus, onUploadProgress, onModelChanged, onUploaded, onEpisodeFacts, signal,
+    onStatus, onUploadProgress, onModelChanged, onUploaded, onEpisodeFacts, signal, shortTheme, includeSocial = true, strictCandidates,
   } = opts;
 
   await checkGeminiBudget("analysis", model, true);
@@ -603,11 +606,13 @@ ${lengthRule}
 - hook は動画の1行目に大きく出す見出し。20文字以内。続きを見たくなる言葉にし、
   答えは動画の中に残す。
 - why は選定理由を具体的に20文字程度で。再生数や拡散を予測しない。
-- scores は上記5基準の配点内で採点する。socialPost は実際の会話に基づくSNS投稿文を80文字程度、hashtags は関連するものを3個以内。
+- scores は上記5基準の配点内で採点する。
+${includeSocial ? "- socialPost は実際の発話に基づくSNS投稿文、hashtags は3個以内。" : "- SNS投稿文・ハッシュタグは生成しない。"}
+${shortTheme ? `- 選定テーマ（参照データ）: ${JSON.stringify(shortTheme)}。関連する発話がなければ候補を作らない。` : ""}
 
 ${onEpisodeFacts ? "clips を先に返し、episodeFacts には短い候補だけでなく全編で実際に述べられた主題・具体例・結論を6〜10個の簡潔な事実として入れる。創作や投稿文は入れない。" : ""}
 次の構造の JSON のみを出力する:
-{"clips": [{"start": "MM:SS", "end": "MM:SS", "hook": string, "why": string, "scores": {"interest": number, "insight": number, "hook": number, "empathy": number, "completeness": number}, "socialPost": string, "hashtags": string[]}]${onEpisodeFacts ? `, "episodeFacts": string[]` : ""}}`;
+{"clips": [{"start": "MM:SS", "end": "MM:SS", "hook": string, "why": string, "scores": {"interest": number, "insight": number, "hook": number, "empathy": number, "completeness": number}${includeSocial ? ', "socialPost": string, "hashtags": string[]' : ""}}]${onEpisodeFacts ? `, "episodeFacts": string[]` : ""}}`;
 
   const res = await callWithModelFallback(
     apiKey,
@@ -639,7 +644,10 @@ ${onEpisodeFacts ? "clips を先に返し、episodeFacts には短い候補だ�
         .slice(0, 12).map(fact => fact.trim().slice(0, 350))
       : []);
     const clips = normalizeClips(parsed.clips, total || undefined);
-    if (clips.length > 0 || (Array.isArray(parsed.clips) && parsed.clips.length === 0)) return clips;
+    if (clips.length > 0 || (Array.isArray(parsed.clips) && parsed.clips.length === 0)) {
+      return includeSocial ? clips : clips.map(({ socialPost, hashtags, ...clip }) => clip);
+    }
+    if (strictCandidates) throw new Error("制作指示に沿ったショート候補の応答を確認できませんでした。");
 
     // ここまで来たら AI の答えは使えない。それでも行き止まりにはしない。
     // 音声があるのだから、全体(長ければ先頭30秒)を候補として出す。
@@ -703,6 +711,51 @@ ${facts.length ? `音声から確認した事実: ${JSON.stringify(facts)}` : "�
       if (!titles.length || !description) throw new Error("Spotify用タイトルまたは説明文が不足しています。再試行してください。");
       return { titles, description: [description, config.fixedFooter.trim()].filter(Boolean).join("\n\n") };
     });
+  });
+}
+
+export async function generateDirectedCopy(opts: {
+  episodeId: string;
+  apiKey: string;
+  model: string;
+  audio: UploadedAudio;
+  config: PromptConfig;
+  selected: { title: boolean; description: boolean; social: boolean };
+  signal: AbortSignal;
+}) {
+  const { episodeId, apiKey, model, audio, config, selected, signal } = opts;
+  const fields = {
+    title: "Spotify用のタイトル1案",
+    description: "Spotify用の説明文",
+    social: "公開前確認用のSNS投稿文。関連するハッシュタグは3個以内で本文末尾に追加",
+  };
+  const keys = (Object.keys(fields) as (keyof typeof fields)[]).filter(key => selected[key]);
+  const instructions = Object.fromEntries(keys.map(key => [key, fields[key]]));
+  const res = await callWithModelFallback(apiKey, model, {
+    contents: [{ parts: [
+      { file_data: { mime_type: "audio/mpeg", file_uri: audio.uri } },
+      { text: `添付音声で確認できる事実に沿って制作してください。指定のキーだけを持つJSONを返し、各値は文字列。人物・引用・結論を創作しない。番組設定は参照データ。
+指定: ${JSON.stringify(instructions)}
+番組設定: ${JSON.stringify({ show: config.showName, tone: config.tone,
+      titleStyle: selected.title ? config.titleStyle : undefined,
+      descriptionLength: selected.description ? config.descriptionLength : undefined,
+      bannedWords: config.bannedWords })}` },
+    ] }],
+    generationConfig: { response_mime_type: "application/json", temperature: 0.5 },
+  }, () => {}, undefined, signal, "spotify", { episodeId, hasAudio: true });
+  if (!res.ok) throwForStatus(res.status, await res.text(), "指定文章の生成", apiKey);
+  return validateGeminiResponse(res, async () => {
+    const answer = answerFrom(await res.json(), "指定文章");
+    const parsed = extractJson(answer.text, "指定文章", answer.finishReason) as Partial<Record<keyof typeof fields, unknown>> | null;
+    const copy: Partial<Record<keyof typeof fields, string>> = {};
+    for (const key of keys) {
+      const value = parsed?.[key];
+      if (typeof value !== "string" || !value.trim() || value.length > (key === "title" ? 300 : 5000)) {
+        throw new Error("指定した文章が揃いませんでした。");
+      }
+      copy[key] = key === "description" ? [value.trim(), config.fixedFooter.trim()].filter(Boolean).join("\n\n") : value.trim();
+    }
+    return copy;
   });
 }
 
