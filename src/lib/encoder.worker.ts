@@ -38,6 +38,7 @@ import { openAudio, type BlockHandler, type BlockReader } from "./audio/source";
 import { MixedReader, dbToGain, matchGainsDb, type MixSource } from "./audio/mix";
 import { SpectrumMeter, matchToneDb, toneFilters, toneLevelShiftDb, BANDS } from "./audio/tone";
 import type { ToneCurve } from "./audio/tone";
+import { createQuietBgm } from "./audio/quietBgm";
 import { Mp3Stream, decimationFactor } from "./audio/mp3";
 import { ANALYZE_SHARE } from "./progress";
 
@@ -69,6 +70,7 @@ interface Request {
    * 「ショート」ページのように配信用 MP3 が要らない場面のためのもの。
    */
   purpose?: "publish" | "ai" | "measure" | "mp3-only";
+  bgm?: boolean;
 }
 
 /**
@@ -281,7 +283,14 @@ self.onmessage = async (e: MessageEvent<Request>) => {
     if (purpose === "mp3-only") {
       const reader = await openAudio(file, BLOCK_SECONDS, true);
       const stream = new Mp3Stream(Math.min(2, reader.numChannels), reader.sampleRate, bitrate);
-      await reader.read((channels, length) => stream.write(channels.slice(0, 2), length));
+      const mix = e.data.bgm ? createQuietBgm(reader.sampleRate, reader.durationSec) : undefined;
+      let at = 0;
+      await reader.read((channels, length) => {
+        const output = channels.slice(0, 2);
+        mix?.(output, length, at);
+        at += length;
+        return stream.write(output, length);
+      });
       const mp3 = await stream.finish();
       self.postMessage({ type: "done", mp3 }, [mp3]);
       return;

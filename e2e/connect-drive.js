@@ -66,6 +66,7 @@ const answer = value => ({ candidates: [{ content: { parts: [{ text: JSON.string
     let readReport = 0;
     let geminiRequests = 0;
     let fullSourceUploads = 0;
+    const fullSourceDigests = [];
     let sourceBytes = readFileSync(path);
     const files = new Map(), uploads = new Map(), generations = [], unexpected = [];
     const cors = {
@@ -132,7 +133,10 @@ const answer = value => ({ candidates: [{ content: { parts: [{ text: JSON.string
       const req = route.request();
       geminiRequests++;
       if (req.url().includes("/upload/")) {
-        if (req.headers()["content-type"] === "audio/mpeg") fullSourceUploads++;
+        if (req.headers()["content-type"] === "audio/mpeg") {
+          fullSourceUploads++;
+          fullSourceDigests.push(hash(req.postDataBuffer()));
+        }
         return route.fulfill({ json: { file: { name: "files/mock", uri: "https://example.invalid/audio", state: "ACTIVE" } } });
       }
       if (req.url().includes(":generateContent")) {
@@ -173,7 +177,7 @@ const answer = value => ({ candidates: [{ content: { parts: [{ text: JSON.string
       const validation = await page.evaluate(async base => {
         const { parseInstruction } = await import("/src/modules/connect/contract.ts");
         return [
-          { outputs: {} }, { outputs: { shorts: 4 } }, { outputs: { title: "true" } },
+          { outputs: {} }, { outputs: { shorts: 1 }, bgm: true }, { outputs: { shorts: 4 } }, { outputs: { title: "true" } },
           { outputs: { shorts: 2 }, shortRanges: [{ startMs: 0, endMs: 5000 }, { startMs: 3000, endMs: 7000 }] },
         ].every(options => {
           try { parseInstruction({ ...base, ...options }); return false; } catch { return true; }
@@ -185,7 +189,7 @@ const answer = value => ({ candidates: [{ content: { parts: [{ text: JSON.string
       const cases = [
         [{}, ["mp3"], ["copy:title,description"], ["title", "description"], 1],
         [{ preset: "enhanced" }, ["short-1", "mp3"], ["clips", "copy:title,description,social", "caption"], ["title", "description", "social"], 1],
-        [{ preset: "focus", shortTheme: "合成エピソード" }, ["short-1", "feature", "mp3"], ["clips", "copy:title,description,social", "caption"], ["title", "description", "social"], 1],
+        [{ preset: "focus", shortTheme: "合成エピソード", bgm: true }, ["short-1", "feature", "mp3"], ["clips", "copy:title,description,social", "caption"], ["title", "description", "social"], 1],
         [{ preset: "focus", outputs: { mp3: true } }, ["mp3"], [], [], 0],
         [{ outputs: { title: true } }, [], ["copy:title"], ["title"], 1],
         [{ outputs: { shorts: 1 }, videoProfile: "high", shortRanges: [{ startMs: 250, endMs: 4250 }] }, ["short-1"], ["caption"], [], 0],
@@ -239,6 +243,18 @@ const answer = value => ({ candidates: [{ content: { parts: [{ text: JSON.string
           }
         }
       }
+      assert.equal(new Set(fullSourceDigests).size, 1, "BGM never changes Gemini's source audio");
+      const readReceipt = jobId => JSON.parse([...files.values()].find(item => item.meta.name === `connect-${jobId}-result.json`).bytes);
+      const dry = readReceipt("direction-0"), wet = readReceipt("direction-2");
+      assert.notEqual(dry.outputs.find(x => x.role === "mp3").sha256, wet.outputs.find(x => x.role === "mp3").sha256);
+      assert.equal(wet.direction.bgm, true);
+      const getShort = jobId => readReceipt(jobId).outputs.find(x => x.role === "short-1");
+      const shortAudio = jobId => {
+        const path = join(root, jobId + ".mp4");
+        writeFileSync(path, files.get(getShort(jobId).driveFileId).bytes);
+        return execFileSync("ffmpeg", ["-v", "error", "-i", path, "-map", "0:a:0", "-c:a", "pcm_s16le", "-f", "hash", "-"]).toString();
+      };
+      assert.equal(shortAudio("direction-1"), shortAudio("direction-2"), "BGM never changes Shorts audio");
       console.log("OK CONNECT v4 normal, enhanced, focus, explicit MP3/title/fixed cuts, usage and approvals");
       return;
     }

@@ -1,12 +1,24 @@
 const assert = require("node:assert/strict");
 const { chromium } = require("playwright");
 const { execFileSync } = require("node:child_process");
+const { mkdtempSync, readFileSync, rmSync } = require("node:fs");
+const { tmpdir } = require("node:os");
+const { join } = require("node:path");
 
 const base = process.env.FEATURE_DEV_URL || "http://localhost:4292";
+const bgmTest = process.env.FEATURE_TEST_BGM === "1";
 const timingTest = process.env.FEATURE_TEST_WEBKIT_TIMING === "1";
 const inputRate = process.env.FEATURE_TEST_LOW_RATE === "1" ? 24000 : 44100;
-const audio = execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", `sine=frequency=440:sample_rate=${inputRate}`,
-  "-t", "4", "-f", timingTest ? "wav" : "mp3", "pipe:1"]);
+function makeFixture() {
+  const temporary = mkdtempSync(join(tmpdir(), "feature-video-fixture-"));
+  try {
+    const name = join(temporary, timingTest ? "edited.wav" : "edited.mp3");
+    execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", `sine=frequency=440:sample_rate=${inputRate}`,
+      "-t", "4", name]);
+    return readFileSync(name);
+  } finally { rmSync(temporary, { recursive: true, force: true }); }
+}
+const audio = makeFixture();
 
 (async () => {
   const browser = await chromium.launch(require("./browser-options"));
@@ -51,6 +63,17 @@ const audio = execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", `sine=
     const mimeType = timingTest ? "audio/wav" : "audio/mpeg";
     await page.getByLabel(/完成した本編/).setInputFiles({ name, mimeType, buffer: audio });
     await page.getByText("本編を取り込みました。").waitFor();
+    if (bgmTest) {
+      const toggle = page.getByLabel(/本編に微音BGM/);
+      assert.equal(await toggle.isChecked(), false);
+      const mp3 = page.getByRole("button", { name: "本編MP3を書き出す" });
+      await mp3.click();
+      await page.getByText("BGMなし", { exact: true }).waitFor();
+      await toggle.check();
+      await mp3.click();
+      await page.getByText("BGMあり", { exact: true }).waitFor();
+      assert.equal(await page.getByRole("link", { name: "MP3を保存" }).count(), 2);
+    }
     await page.getByRole("button", { name: "YouTube本編", exact: true }).click();
     await page.getByText("動画化は未選抜").waitFor();
     assert.equal(await page.getByRole("button", { name: "YouTube本編を書き出す" }).count(), 0);
@@ -63,6 +86,7 @@ const audio = execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", `sine=
     await page.getByLabel("回番号", { exact: true }).fill("42");
     await page.getByLabel(/本編の配信予定/).fill("2026-12-20T18:15");
     const render = page.getByRole("button", { name: "YouTube本編を書き出す" });
+    assert.equal(await page.getByLabel(/本編に微音BGM/).isChecked(), bgmTest);
     await page.evaluate(() => Object.defineProperty(navigator.storage, "getDirectory", {
       configurable: true, value() { throw new DOMException("mock quota", "QuotaExceededError"); },
     }));
