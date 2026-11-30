@@ -37,4 +37,4 @@ jobs:
           CONNECT_V3=1 node e2e/connect-drive.js
           node e2e/connect-drive.js
           FEATURE_DEV_URL="$CONNECT_ORIGIN" FEATURE_TEST_CODEC=1 FEATURE_TEST_WEBKIT_TIMING=1 node e2e/feature-video.js
-          node e2e/shorts-batch.js 4375
+          (cd e2e && node make-fixtures.js && node shorts-batch.js 4375)
