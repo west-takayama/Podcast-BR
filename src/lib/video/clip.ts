@@ -31,6 +31,7 @@ import {
 } from "mediabunny";
 import { chooseClipCapability, type ClipCapability } from "./capability";
 export type { ClipCapability } from "./capability";
+import { retroVideo, shortHeight, type ShortResolution } from "./profiles";
 import type { TranscriptSegment } from "../gemini";
 import { parseTimestamp } from "../id3";
 import { wrapJapanese } from "../image";
@@ -38,7 +39,10 @@ import { wrapJapanese } from "../image";
 /** 縦型ショートの標準寸法。TikTok / Reels / Shorts すべてこれで通る。 */
 export const CLIP_WIDTH = 1080;
 export const CLIP_HEIGHT = 1920;
-const FPS = 30;
+function clipProfile(resolution: ShortResolution) {
+  return resolution === 360 ? retroVideo.short
+    : { width: resolution, height: shortHeight(resolution), fps: 30, bitrate: QUALITY_HIGH };
+}
 const CLIP_AUDIO_RATE = 48_000;
 const CLIP_AUDIO_BITRATE = 128_000;
 
@@ -67,7 +71,7 @@ export interface ClipOptions {
   signal?: AbortSignal;
   /** 事前に調べたコーデック。省くとこの場で調べる。 */
   capability?: ClipCapability;
-  resolution?: 720 | 1080;
+  resolution?: ShortResolution;
 }
 
 /**
@@ -76,11 +80,12 @@ export interface ClipOptions {
  * SNS 投稿向けの H.264 + AAC を優先し、端末が対応しなければ WebM を選ぶ。
  * 実際の書き出しと同じ解像度・ビットレート・音声サンプルレートで確認する。
  */
-export async function detectCapability(): Promise<ClipCapability | null> {
+export async function detectCapability(resolution: ShortResolution = 360): Promise<ClipCapability | null> {
   if (typeof VideoEncoder === "undefined" || typeof AudioEncoder === "undefined") return null;
   try {
+    const { width, height, bitrate } = clipProfile(resolution);
     return await chooseClipCapability(
-      codecs => getFirstEncodableVideoCodec(codecs, { width: CLIP_WIDTH, height: CLIP_HEIGHT, bitrate: QUALITY_HIGH }),
+      codecs => getFirstEncodableVideoCodec(codecs, { width, height, bitrate }),
       codecs => getFirstEncodableAudioCodec(codecs, { sampleRate: CLIP_AUDIO_RATE, bitrate: CLIP_AUDIO_BITRATE }),
     );
   } catch {
@@ -964,26 +969,28 @@ export async function renderClip(opts: ClipOptions): Promise<Blob> {
     const drawing = { textLayouts: new Map<string, TextLayout>() };
 
     canvas = document.createElement("canvas");
-    const scale = opts.resolution === 720 ? 2 / 3 : 1;
-    canvas.width = Math.round(CLIP_WIDTH * scale);
-    canvas.height = Math.round(CLIP_HEIGHT * scale);
+    const resolution = opts.resolution ?? 360;
+    const { width, height, fps, bitrate } = clipProfile(resolution);
+    const scale = width / CLIP_WIDTH;
+    canvas.width = width;
+    canvas.height = height;
     const ctx = canvas.getContext("2d", { alpha: false });
     if (!ctx) throw new Error("描画できませんでした");
     ctx.scale(scale, scale);
 
-    const cap = opts.capability ?? (await detectCapability());
+    const cap = opts.capability ?? (await detectCapability(resolution));
     if (!cap) throw new Error("この端末では動画を書き出せません");
     output = new Output({
       format: cap.mp4 ? new Mp4OutputFormat({ fastStart: "in-memory" }) : new WebMOutputFormat(),
       target: new BufferTarget(),
     });
-    const videoSource = new CanvasSource(canvas, { codec: cap.videoCodec, bitrate: QUALITY_HIGH });
+    const videoSource = new CanvasSource(canvas, { codec: cap.videoCodec, bitrate });
     const audioSource = new AudioBufferSource({
       codec: cap.audioCodec,
       bitrate: CLIP_AUDIO_BITRATE,
       transform: buffer.sampleRate === CLIP_AUDIO_RATE ? undefined : { sampleRate: CLIP_AUDIO_RATE },
     });
-    output.addVideoTrack(videoSource, { frameRate: FPS });
+    output.addVideoTrack(videoSource, { frameRate: fps });
     output.addAudioTrack(audioSource);
     await output.start();
 
@@ -992,14 +999,14 @@ export async function renderClip(opts: ClipOptions): Promise<Blob> {
     signal?.throwIfAborted();
     audioSource.close();
 
-    const totalFrames = Math.ceil(duration * FPS - 1e-7);
+    const totalFrames = Math.ceil(duration * fps - 1e-7);
 
     if (frameSink) {
       // 元動画のコマを1枚ずつ受け取りながら書き出す。
       // samplesAtTimestamps は時刻が昇順なら各パケットを一度しかデコードしないので、
       // 1コマずつ getSample を呼ぶより桁違いに速い。
       const firstVideoTime = await videoTrack!.getFirstTimestamp();
-      const stamps = Array.from({ length: totalFrames }, (_, i) => Math.max(firstVideoTime, startSec + i / FPS));
+      const stamps = Array.from({ length: totalFrames }, (_, i) => Math.max(firstVideoTime, startSec + i / fps));
       let i = 0;
       let previous: VideoSample | null = null;
       try {
@@ -1009,7 +1016,7 @@ export async function renderClip(opts: ClipOptions): Promise<Blob> {
             previous = sample;
           }
           signal?.throwIfAborted();
-          const t = i / FPS;
+          const t = i / fps;
           const frame = previous ? {
             width: previous.displayWidth,
             height: previous.displayHeight,
@@ -1020,7 +1027,7 @@ export async function renderClip(opts: ClipOptions): Promise<Blob> {
           drawingMs += performance.now() - drawStarted;
           const encodeStarted = performance.now();
           try {
-            await videoSource.add(t, Math.min(1 / FPS, duration - t));
+            await videoSource.add(t, Math.min(1 / fps, duration - t));
           } finally {
             encodingMs += performance.now() - encodeStarted;
           }
@@ -1033,13 +1040,13 @@ export async function renderClip(opts: ClipOptions): Promise<Blob> {
     } else {
       for (let i = 0; i < totalFrames; i++) {
         signal?.throwIfAborted();
-        const t = i / FPS;
+        const t = i / fps;
         const drawStarted = performance.now();
         drawFrame(ctx, opts, captions, levels, t, duration, undefined, drawing);
         drawingMs += performance.now() - drawStarted;
         const encodeStarted = performance.now();
         try {
-          await videoSource.add(t, Math.min(1 / FPS, duration - t));
+          await videoSource.add(t, Math.min(1 / fps, duration - t));
         } finally {
           encodingMs += performance.now() - encodeStarted;
         }

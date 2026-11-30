@@ -1,3 +1,4 @@
+import { snsVideo } from "../../lib/video/profiles";
 import { ConnectFailure, ConnectRunFailure, connectErrorCode, type ConnectStage } from "./failure";
 import { findClips } from "../editorial/analysis";
 import { generateDirectedCopy, isAudioUsable, transcribeRange, uploadEpisodeAudio, useDirectCaptionAudio } from "../../lib/gemini";
@@ -53,6 +54,8 @@ export async function runInstruction(input: Instruction, file: File | undefined,
     if (prior && (prior.folderId !== folderId || JSON.stringify(prior.input) !== JSON.stringify(input))) throw new Error("同じ配信回に異なる指示が登録されています。");
     if (prior?.receipt?.saved) return prior.receipt.saved;
     const journal: Journal = prior ?? { input, folderId, startedAt: Date.now(), outputs: {} };
+    const videoProfile = journal.videoProfile ??= direction?.videoProfile ?? (prior || !direction ? "legacy" : "retro");
+    const shortResolution = videoProfile === "retro" ? 360 : snsVideo.shortResolution;
     const persist = () => connectStore(key, journal);
     const drive = connectDrive(folderId, token, signal);
     const sourceName = "connect-source-" + input.episodeId + "-" + input.jobId + "-" + input.sourceSha256;
@@ -202,7 +205,7 @@ export async function runInstruction(input: Instruction, file: File | undefined,
               stage("mp4-render");
               status("横長動画を生成しています。");
               const { generateLongVideo } = await import("../video/longVideo");
-              const result = await generateLongVideo({ file, title, number: input.number, height: 360, signal,
+              const result = await generateLongVideo({ file, title, number: input.number, height: videoProfile === "sns" ? snsVideo.featureHeight : 360, retro: videoProfile === "retro", signal,
                 onProgress: value => status("横長動画 " + Math.floor(value * 100) + "%") });
               output.opfs = result.file.name;
             } else {
@@ -226,14 +229,14 @@ export async function runInstruction(input: Instruction, file: File | undefined,
                 await persist();
               }
               stage("mp4-capability");
-              const capability = input.format !== "bridge-connect-v2" ? await detectCapability() : undefined;
+              const capability = input.format !== "bridge-connect-v2" ? await detectCapability(shortResolution) : undefined;
               if (input.format !== "bridge-connect-v2" && !capability?.mp4) throw new DOMException("この端末で縦型H.264/AACを書き出せません。", "NotSupportedError");
               const logo = input.format !== "bridge-connect-v2" ? await fetch(new URL("/icon-192.png", location.origin))
                 .then(response => response.ok ? response.blob().then(createImageBitmap) : undefined).catch(() => undefined) : undefined;
               try {
                 stage("mp4-render");
                 const video = await renderClip({ recording: file, startSec, endSec, hook: clip.hook, showName: settings.prompt.showName,
-                  episodeNumber: input.number, accent: settings.accentColor, captionCues: output.captions, resolution: 720, signal, capability: capability ?? undefined, logo });
+                  episodeNumber: input.number, accent: settings.accentColor, captionCues: output.captions, resolution: shortResolution, signal, capability: capability ?? undefined, logo });
                 output.body = video.slice(0, video.size, video.type.split(";")[0]);
                 if (input.format !== "bridge-connect-v2") {
                   if (output.body.type !== "video/mp4") throw new DOMException("縦型MP4の生成に失敗しました。", "NotSupportedError");
@@ -283,7 +286,7 @@ export async function runInstruction(input: Instruction, file: File | undefined,
         stage("result-save");
         const receipt = { format: "bridge-connect-result-v2", jobId: input.jobId, episodeId: input.episodeId,
           sourceSha256: input.sourceSha256, title, description,
-          ...(direction ? { direction, generatedCopy: journal.copy ?? {}, shortfall: input.shorts - (journal.clips?.length ?? 0) } : {}),
+          ...(direction ? { direction, videoProfile, generatedCopy: journal.copy ?? {}, shortfall: input.shorts - (journal.clips?.length ?? 0) } : {}),
           generation: "complete", storage: "complete", publication: "approval-required",
           outputs: outputs.map(({ key: role }) => ({ role, ...journal.outputs[role].saved,
             productionMs: journal.outputs[role].elapsedMs, publisherManifestId: journal.outputs[role].manifest?.driveFileId })),

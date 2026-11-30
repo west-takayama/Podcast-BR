@@ -1,3 +1,4 @@
+import { shortHeight, type ShortResolution } from "../lib/video/profiles";
 import Selection, { useFeature } from "../modules/video/Selection";
 import { getFeature } from "../modules/video/store";
 import { qualityClips, withParentTitle, type ShortParent } from "../modules/video/feature";
@@ -139,7 +140,7 @@ export default function ShortsPanel({ settings, previousTitles, onModelChanged, 
   const [frames, setFrames] = useState<Record<number, CoverCandidate[]>>({});
   const [covers, setCovers] = useState<Record<number, Cover>>({});
   const [withCaptions, setWithCaptions] = useState(!existing || !!settings.apiKey || !!existing.transcript?.length);
-  const [resolution, setResolution] = useState<720 | 1080>(1080);
+  const [resolution, setResolution] = useState<ShortResolution>(360);
   const [cap, setCap] = useState<ClipCapability | null | undefined>(undefined);
   const [shareStatus, setShareStatus] = useState("");
   const previousArchiveBackground = useRef(existing?.background);
@@ -172,11 +173,14 @@ export default function ShortsPanel({ settings, previousTitles, onModelChanged, 
   }, [production?.id, production?.original, sessionId, clips, spotify, nudges, captions, speakers, speakerLinks, withCaptions, resolution, results]);
 
   useEffect(() => {
+    let active = true;
+    setCap(undefined);
     loadClipLib()
-      .then((m) => m.detectCapability())
-      .then(setCap)
-      .catch(() => setCap(null));
-  }, []);
+      .then((m) => m.detectCapability(resolution))
+      .then(value => { if (active) setCap(value); })
+      .catch(() => { if (active) setCap(null); });
+    return () => { active = false; };
+  }, [resolution]);
 
   useEffect(() => {
     const urls = urlsRef.current;
@@ -742,7 +746,7 @@ export default function ShortsPanel({ settings, previousTitles, onModelChanged, 
         capability: cap ?? undefined,
         resolution,
       }), undefined, cap ? {
-        height: resolution === 720 ? 1280 : 1920,
+        height: shortHeight(resolution),
         video: cap.videoCodec,
         audio: cap.audioCodec,
         seconds: Math.round((endSec - startSec) * 1000) / 1000,
@@ -1134,15 +1138,17 @@ export default function ShortsPanel({ settings, previousTitles, onModelChanged, 
           )}
           {cap && <p className="muted">{cap.mp4 ? "出力形式 MP4（H.264 / AAC）" : "出力形式 WebM。SNS投稿用のMP4は対応する端末で書き出してください。"}</p>}
 
-          {cap && (
-            <>
-              <label>
+          <label>
                 次の書き出しの画質
-                <select value={resolution} onChange={event => setResolution(event.target.value === "720" ? 720 : 1080)}>
-                  <option value={1080}>1080 × 1920（標準）</option>
-                  <option value={720}>720 × 1280（軽量）</option>
+                <select value={resolution} onChange={event => setResolution(Number(event.target.value) as ShortResolution)}>
+                  <option value={360}>360 × 640・15fps（RETRO STANDARD）</option>
+                  <option value={720}>720 × 1280・30fps（SNS向け）</option>
+                  <option value={1080}>1080 × 1920・30fps（高画質）</option>
                 </select>
               </label>
+          {resolution === 360 && <p className="muted">TikTok・Reelsへの投稿用は720 × 1280・30fpsを選んでください。</p>}
+          {cap && (
+            <>
               {withCaptions && !lines && (
                 <button onClick={prepareCaptions}>📝 先に字幕を作って確認する</button>
               )}

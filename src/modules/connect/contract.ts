@@ -1,3 +1,5 @@
+import type { VideoProfile } from "../../lib/video/profiles";
+
 const idPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
 const uuid = /^[a-f0-9-]{36}$/;
 
@@ -13,6 +15,7 @@ type Direction = {
   outputs: Outputs;
   ranges: { startMs: number; endMs: number }[];
   theme?: string;
+  videoProfile?: VideoProfile;
 };
 
 export type Instruction = {
@@ -42,6 +45,8 @@ export function parseInstruction(raw: unknown): Instruction {
       outputs.shorts = shorts;
     }
     if (!Object.values(outputs).some(Boolean)) return invalid();
+    const videoProfile = source.videoProfile;
+    if (videoProfile !== undefined && videoProfile !== "retro" && videoProfile !== "sns") return invalid();
     const theme = source.shortTheme;
     if (theme !== undefined && (typeof theme !== "string" || !theme.trim() || theme.length > 300 || !outputs.shorts)) return invalid();
     const ranges = source.shortRanges === undefined ? [] : source.shortRanges;
@@ -54,7 +59,7 @@ export function parseInstruction(raw: unknown): Instruction {
     const base = parseInstruction({ ...source, format: "bridge-connect-v3", shorts: outputs.shorts,
       feature: outputs.feature || !outputs.shorts, captions: Boolean(outputs.shorts) });
     return { ...base, format: "bridge-connect-v4", feature: outputs.feature,
-      direction: { preset, outputs, ranges: canonical, ...(typeof theme === "string" ? { theme: theme.trim() } : {}) } };
+      direction: { preset, outputs, ranges: canonical, ...(videoProfile ? { videoProfile } : {}), ...(typeof theme === "string" ? { theme: theme.trim() } : {}) } };
   }
   const value = raw as Instruction | null;
   const text = (str: unknown, max: number) => typeof str === "string" && str.trim() && str.length <= max;

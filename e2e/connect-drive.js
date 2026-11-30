@@ -188,7 +188,7 @@ const answer = value => ({ candidates: [{ content: { parts: [{ text: JSON.string
         [{ preset: "focus", shortTheme: "合成エピソード" }, ["short-1", "feature", "mp3"], ["clips", "copy:title,description,social", "caption"], ["title", "description", "social"], 1],
         [{ preset: "focus", outputs: { mp3: true } }, ["mp3"], [], [], 0],
         [{ outputs: { title: true } }, [], ["copy:title"], ["title"], 1],
-        [{ outputs: { shorts: 1 }, shortRanges: [{ startMs: 250, endMs: 4250 }] }, ["short-1"], ["caption"], [], 0],
+        [{ outputs: { shorts: 1 }, videoProfile: "sns", shortRanges: [{ startMs: 250, endMs: 4250 }] }, ["short-1"], ["caption"], [], 0],
       ];
       for (const [i, [options, roles, expected, copy, uploads]] of cases.entries()) {
         instruction = { ...base, ...options, jobId: "direction-" + i };
@@ -225,10 +225,18 @@ const answer = value => ({ candidates: [{ content: { parts: [{ text: JSON.string
           const manifest = JSON.parse(files.get(result.outputs[0].publisherManifestId).bytes);
           assert.deepEqual(manifest.range, options.shortRanges[0]);
         }
+        assert.equal(result.videoProfile, options.videoProfile ?? "retro");
         for (const output of result.outputs) {
           const file = join(root, output.role + (output.role === "mp3" ? ".mp3" : ".mp4"));
           writeFileSync(file, files.get(output.driveFileId).bytes);
           execFileSync("ffmpeg", ["-v", "error", "-xerror", "-i", file, "-f", "null", "-"]);
+          if (output.role !== "mp3") {
+            const { streams } = JSON.parse(execFileSync("ffprobe", ["-v", "error", "-show_streams", "-of", "json", file]));
+            const video = streams.find(stream => stream.codec_type === "video");
+            const expected = output.role === "feature" ? [640, 360, "15/1"]
+              : options.videoProfile === "sns" ? [720, 1280, "30/1"] : [360, 640, "15/1"];
+            assert.deepEqual([video.width, video.height, video.r_frame_rate], expected);
+          }
         }
       }
       console.log("OK CONNECT v4 normal, enhanced, focus, explicit MP3/title/fixed cuts, usage and approvals");
