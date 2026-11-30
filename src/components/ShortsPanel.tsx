@@ -55,7 +55,6 @@ interface Props {
     transcript?: TranscriptSegment[] | null;
     uploaded?: UploadedAudio | null;
     background?: ImageBitmap | null;
-    previewUrl?: string;
     onClipsFound?: (clips: Clip[]) => void;
   };
 }
@@ -728,7 +727,8 @@ export default function ShortsPanel({ settings, previousTitles, onModelChanged, 
     try {
       signal.throwIfAborted();
       blob = await measureStage("video-export", () => renderClip({
-        ...(hasVideo ? { videoFile: file } : { audioFile: file }),
+        recording: file,
+        useVideo: hasVideo,
         background: bitmap ?? existing?.background ?? undefined,
         logo: logo ?? undefined,
         startSec,
@@ -1093,8 +1093,11 @@ export default function ShortsPanel({ settings, previousTitles, onModelChanged, 
             </div>
           </div>
 
-          {existing?.previewUrl && <audio controls preload="none"
-            src={`${existing.previewUrl}#t=${startSec},${endSec}`} style={{ width: "100%" }} />}
+          <p className="muted">ショートの音声には、選択した収録素材の音声をそのまま使います。</p>
+          {existing && (
+            <CaptionPreview key={`audio:${selected}:${startSec}:${endSec}`}
+              load={async () => (await loadClipLib()).createCaptionPreview(fileRef.current!, startSec, endSec)} />
+          )}
 
           {!hasVideo && (
             <label>

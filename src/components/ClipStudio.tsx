@@ -11,7 +11,6 @@ interface Props {
   episodeId?: string;
   sourceRevision?: string;
   transcriptRevision?: string;
-  audioUrl?: string;
   transcript?: TranscriptSegment[] | null;
   uploaded?: UploadedAudio | null;
   background?: ImageBitmap | null;
@@ -23,9 +22,8 @@ interface Props {
 }
 
 /** Mount the common editor using an episode's local media and saved candidates. */
-export default function ClipStudio({ source, durationSec, episodeId, sourceRevision, transcriptRevision, audioUrl, fileName, clips, originalAudio, settings, onModelChanged, transcript, uploaded, background, onClipsFound }: Props) {
+export default function ClipStudio({ source, durationSec, episodeId, sourceRevision, transcriptRevision, fileName, clips, originalAudio, settings, onModelChanged, transcript, uploaded, background, onClipsFound }: Props) {
   const [picked, setPicked] = useState<File>();
-  const [pickedUrl, setPickedUrl] = useState("");
   const media = picked ?? source;
   const [ready, setReady] = useState<{ media: Blob; file: File; durationSec: number; hasVideo: boolean; openedId: string }>();
   const [error, setError] = useState("");
@@ -36,13 +34,6 @@ export default function ClipStudio({ source, durationSec, episodeId, sourceRevis
       if (id === episodeId) setEditorRevision(previous => previous + 1);
     });
   }, [episodeId, picked]);
-
-  useEffect(() => {
-    if (!picked) return;
-    const url = URL.createObjectURL(picked);
-    setPickedUrl(url);
-    return () => URL.revokeObjectURL(url);
-  }, [picked]);
 
   useEffect(() => {
     if (!media) return;
@@ -68,8 +59,7 @@ export default function ClipStudio({ source, durationSec, episodeId, sourceRevis
       previousTitles={[]}
       onModelChanged={onModelChanged}
       existing={{ ...ready, featureEpisodeId: episodeId, episodeId: picked ? undefined : episodeId, sourceRevision: picked ? undefined : sourceRevision, clips,
-        transcript: picked ? undefined : transcript, uploaded: picked ? undefined : uploaded, background,
-        previewUrl: picked ? pickedUrl : audioUrl, onClipsFound }}
+        transcript: picked ? undefined : transcript, uploaded: picked ? undefined : uploaded, background, onClipsFound }}
     />;
   }
 

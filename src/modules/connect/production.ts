@@ -163,7 +163,7 @@ export async function runInstruction(input: Instruction, file: File | undefined,
                 .then(response => response.ok ? response.blob().then(createImageBitmap) : undefined).catch(() => undefined) : undefined;
               try {
                 stage("mp4-render");
-                const video = await renderClip({ audioFile: file, startSec, endSec, hook: clip.hook, showName: settings.prompt.showName,
+                const video = await renderClip({ recording: file, startSec, endSec, hook: clip.hook, showName: settings.prompt.showName,
                   episodeNumber: input.number, accent: settings.accentColor, captionCues: output.captions, resolution: 720, signal, capability: capability ?? undefined, logo });
                 output.body = video.slice(0, video.size, video.type.split(";")[0]);
                 if (input.format === "bridge-connect-v3") {

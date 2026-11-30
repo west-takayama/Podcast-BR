@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { displayCueAt, type DisplayCue } from "../lib/video/captionAlignment";
 
 export default function CaptionPreview({ cues, load }: {
-  cues: DisplayCue[];
+  cues?: DisplayCue[];
   load: () => Promise<Blob>;
 }) {
   const audio = useRef<HTMLAudioElement>(null);
@@ -41,18 +41,18 @@ export default function CaptionPreview({ cues, load }: {
       if (mounted.current) setStatus("試聴音声を準備できませんでした。");
     }
   };
-  const cue = displayCueAt(cues, time);
+  const cue = cues && displayCueAt(cues, time);
 
   return (
     <div className="caption-preview">
       {url ? (
         <>
           <audio ref={audio} src={url} controls preload="metadata" />
-          <div aria-label="表示中の字幕" className="caption-preview-text" style={{ color: cue?.speakerColor }}>
+          {cues && <div aria-label="表示中の字幕" className="caption-preview-text" style={{ color: cue?.speakerColor }}>
             {cue && <><strong>{cue.speaker}</strong><br />{cue.text}</>}
-          </div>
+          </div>}
         </>
-      ) : <button type="button" disabled={status === "試聴音声を準備中…"} onClick={() => void prepare()}>字幕と音声を試聴</button>}
+      ) : <button type="button" disabled={status === "試聴音声を準備中…"} onClick={() => void prepare()}>{cues ? "字幕と音声を試聴" : "収録音声を試聴"}</button>}
       {status && <p role="status">{status}</p>}
     </div>
   );

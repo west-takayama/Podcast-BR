@@ -45,13 +45,10 @@ const CLIP_AUDIO_BITRATE = 128_000;
 const FONT_STACK = `-apple-system, BlinkMacSystemFont, "Hiragino Sans", "Noto Sans JP", sans-serif`;
 
 export interface ClipOptions {
-  /**
-   * 音声の入り口は保存素材のBlob。動画なら映像も使う。
-   * 動画を渡した場合は、その映像を切り出して縦型に収める。
-   */
-  /** 動画から作る場合の元ファイル。映像と音声の両方をここから取る。 */
-  videoFile?: Blob;
-  audioFile?: Blob;
+  /** The selected recording is the sole source of audio. */
+  recording: Blob;
+  /** Draw frames from that same recording when it is a decodable video. */
+  useVideo?: boolean;
   logo?: CanvasImageSource;
   startSec: number;
   endSec: number;
@@ -489,7 +486,7 @@ function drawBars(
  * 区間の音声だけをデコードする。
  * 60分ぶんを丸ごと展開するとスマホでは落ちるため、必要な秒数だけ取り出す。
  */
-async function decodeRange(
+async function decodeRecordingRange(
   input: Input,
   startSec: number,
   endSec: number,
@@ -576,7 +573,7 @@ function pcmWav(buffer: AudioBuffer): ArrayBuffer {
 export async function prepareCaptionAudio(file: Blob, startSec: number, endSec: number, signal?: AbortSignal) {
   const input = new Input({ formats: ALL_FORMATS, source: new BlobSource(file) });
   try {
-    const { buffer } = await measureStage("caption-audio-decode", () => decodeRange(input, startSec, endSec, signal));
+    const { buffer } = await measureStage("caption-audio-decode", () => decodeRecordingRange(input, startSec, endSec, signal));
     const planes = Array.from({ length: buffer.numberOfChannels }, (_, c) => buffer.getChannelData(c));
     const activity = detectActivity(planes, buffer.sampleRate);
     const mono = new AudioBuffer({ length: buffer.length, sampleRate: buffer.sampleRate, numberOfChannels: 1 });
@@ -609,7 +606,7 @@ export async function prepareCaptionAudio(file: Blob, startSec: number, endSec: 
 export async function createCaptionPreview(file: Blob, startSec: number, endSec: number): Promise<Blob> {
   const input = new Input({ formats: ALL_FORMATS, source: new BlobSource(file) });
   try {
-    const { buffer } = await decodeRange(input, startSec, endSec);
+    const { buffer } = await decodeRecordingRange(input, startSec, endSec);
     return new Blob([pcmWav(buffer)], { type: "audio/wav" });
   } finally {
     input.dispose();
@@ -651,7 +648,7 @@ export async function inspectClipSource(file: Blob): Promise<{ durationSec: numb
 export async function captionActivityForRange(file: Blob, startSec: number, endSec: number, signal?: AbortSignal) {
   const input = new Input({ formats: ALL_FORMATS, source: new BlobSource(file) });
   try {
-    const { buffer } = await decodeRange(input, startSec, endSec, signal);
+    const { buffer } = await decodeRecordingRange(input, startSec, endSec, signal);
     return detectActivity(Array.from({ length: buffer.numberOfChannels }, (_, ch) => buffer.getChannelData(ch)), buffer.sampleRate);
   } finally {
     input.dispose();
@@ -746,8 +743,6 @@ export async function renderCover(opts: {
       drawFrame(
         ctx,
         {
-          startSec: 0,
-          endSec: 1,
           hook: opts.hook,
           showName: opts.showName,
           accent: opts.accent,
@@ -817,7 +812,7 @@ function fittedText(
 
 function drawFrame(
   ctx: CanvasRenderingContext2D,
-  opts: ClipOptions,
+  opts: Pick<ClipOptions, "accent" | "background" | "logo" | "showName" | "episodeNumber" | "hook">,
   captions: Caption[],
   levels: Float32Array,
   t: number,
@@ -945,22 +940,20 @@ export async function renderClip(opts: ClipOptions): Promise<Blob> {
 
 
   onProgress?.(0.02);
-  const source = opts.videoFile ?? opts.audioFile;
-  if (!source) throw new Error("書き出す素材がありません。");
-  const input = new Input({ formats: ALL_FORMATS, source: new BlobSource(source) });
+  const input = new Input({ formats: ALL_FORMATS, source: new BlobSource(opts.recording) });
   let output: Output | undefined;
   let canvas: HTMLCanvasElement | undefined;
   let drawingMs = 0;
   let encodingMs = 0;
   let completed = false;
   try {
-    const { buffer, levels } = await measureStage("video-audio-decode", () => decodeRange(input, startSec, endSec, signal));
+    const { buffer, levels } = await measureStage("video-audio-decode", () => decodeRecordingRange(input, startSec, endSec, signal));
     const duration = buffer.duration;
     // 動画から作る場合は、その映像を背景として使う。
     // ただし端末が復号できない形式のことがある(ブラウザの録画で作った
     // MP4 の中身が VP9、など)。そこで丸ごと失敗させると、音声も字幕も
     // 揃っているのに何も作れない。**映像だけ諦めて**単色の背景で作る。
-    const videoTrack = opts.videoFile ? await input.getPrimaryVideoTrack() : null;
+    const videoTrack = opts.useVideo ? await input.getPrimaryVideoTrack() : null;
     const usableVideo = videoTrack ? await videoTrack.canDecode() : false;
     if (videoTrack && !usableVideo) opts.onVideoUnusable?.();
     const frameSink = usableVideo && videoTrack ? new VideoSampleSink(videoTrack) : null;

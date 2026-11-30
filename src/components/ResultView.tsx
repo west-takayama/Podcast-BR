@@ -649,7 +649,6 @@ export default function ResultView({
           episodeId={shortsEpisodeId}
           sourceRevision={shortsSourceRevision}
           transcriptRevision={shortsTranscriptRevision}
-          audioUrl={audioUrl}
           transcript={transcript}
           uploaded={shortsUploaded}
           durationSec={shortsDuration}
