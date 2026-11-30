@@ -194,8 +194,8 @@ const answer = value => ({ candidates: [{ content: { parts: [{ text: JSON.string
         instruction = { ...base, ...options, jobId: "direction-" + i };
         const offset = generations.length, requestOffset = geminiRequests, uploadOffset = fullSourceUploads;
         await page.locator("#instruction").click();
-        await page.getByText(/制作プリセット/).waitFor();
-        await page.locator("#execute").click();
+        await page.locator("#summary").filter({ hasText: "ジョブ " + instruction.jobId }).waitFor();
+        await page.locator("#execute:enabled").evaluate(button => button.click());
         await page.getByText(/生成・Drive保存が完了/).waitFor({ timeout: 60_000 }).catch(async error => {
           throw new Error(`Direction case ${i}: ${await page.locator("#status").innerText()}`, { cause: error });
         });

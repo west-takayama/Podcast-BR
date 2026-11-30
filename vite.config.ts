@@ -15,8 +15,9 @@ export default defineConfig(({ mode }) => {
     // Prepare lazy test dependencies before opening the browser so Vite
     // cannot reload a CONNECT job as its encoder worker starts.
     optimizeDeps: process.env.CONNECT_E2E === "1"
-      ? { include: ["@mediabunny/aac-encoder", "@mediabunny/mp3-encoder"] }
+      ? { noDiscovery: true, include: ["react", "react-dom/client", "mediabunny", "@mediabunny/aac-encoder", "@mediabunny/mp3-encoder"] }
       : undefined,
+    server: process.env.CONNECT_E2E === "1" ? { hmr: false } : undefined,
     resolve: distribution ? { alias: {
       "@mediabunny/mp3-encoder": fileURLToPath(new URL("./third-party/lame/packages/mp3-encoder/src/index.ts", import.meta.url)),
     } } : undefined,
