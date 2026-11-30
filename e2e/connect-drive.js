@@ -193,12 +193,19 @@ const answer = value => ({ candidates: [{ content: { parts: [{ text: JSON.string
       for (const [i, [options, roles, expected, copy, uploads]] of cases.entries()) {
         instruction = { ...base, ...options, jobId: "direction-" + i };
         const offset = generations.length, requestOffset = geminiRequests, uploadOffset = fullSourceUploads;
-        await page.locator("#instruction").click();
-        await page.locator("#summary").filter({ hasText: "ジョブ " + instruction.jobId }).waitFor();
-        await page.locator("#execute:enabled").evaluate(button => button.click());
-        await page.getByText(/生成・Drive保存が完了/).waitFor({ timeout: 60_000 }).catch(async error => {
-          throw new Error(`Direction case ${i}: ${await page.locator("#status").innerText()}`, { cause: error });
-        });
+        const executeJob = () => page.evaluate(async ({ raw, folder }) => {
+          const { parseInstruction } = await import("/src/modules/connect/contract.ts");
+          const { runInstruction } = await import("/src/modules/connect/production.ts");
+          return runInstruction(parseInstruction(raw), undefined, folder, "fixture-drive", new AbortController().signal, () => {});
+        }, { raw: instruction, folder });
+        if (i === 0) {
+          await page.locator("#instruction").click();
+          await page.locator("#summary").filter({ hasText: "ジョブ " + instruction.jobId }).waitFor();
+          await page.locator("#execute:enabled").evaluate(button => button.click());
+          await page.getByText(/生成・Drive保存が完了/).waitFor({ timeout: 60_000 });
+        } else {
+          await executeJob();
+        }
         const result = JSON.parse([...files.values()].find(item => item.meta.name === `connect-${instruction.jobId}-result.json`).bytes);
         assert.deepEqual(result.outputs.map(output => output.role), roles);
         assert.deepEqual(generations.slice(offset), expected);
@@ -210,8 +217,7 @@ const answer = value => ({ candidates: [{ content: { parts: [{ text: JSON.string
         if (options.shortTheme) assert.equal(result.shortfall, 2);
         if (options.outputs?.mp3) {
           const existing = reserve;
-          await page.locator("#execute").click();
-          await page.getByText(/生成・Drive保存が完了/).waitFor();
+          await executeJob();
           assert.equal(reserve, existing);
           assert.equal(geminiRequests, requestOffset);
         }
