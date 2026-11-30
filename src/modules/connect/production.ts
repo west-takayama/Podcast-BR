@@ -7,6 +7,7 @@ import { sourceClipRange } from "../shorts/checkpoint";
 import { loadSettings } from "../../lib/settings";
 import { withDeadline } from "../../lib/deadline";
 import { readBudget } from "../budget/store";
+import { scale } from "../budget/pricing";
 import { isPaidGeminiConfigured } from "../../adapters/geminiObservability";
 import { blobDigest, candidateIdentity, versionIdentity, DriveSaveError } from "../../lib/driveSave";
 import { validateAudioOutput } from "../../core/productionAsset";
@@ -52,14 +53,30 @@ export async function runInstruction(input: Instruction, file: File | undefined,
     const persist = () => connectStore(key, journal);
     const drive = connectDrive(folderId, token, signal);
     const sourceName = "connect-source-" + input.episodeId + "-" + input.jobId + "-" + input.sourceSha256;
-    const ledgerId = "connect-" + input.jobId;
+    // Gemini's ledger only accepts UUIDs. Persist the ID before the first request
+    // so that interrupted runs and retries share the same accounting history.
+    if (!journal.usageId) {
+      journal.usageId = crypto.randomUUID();
+      journal.legacyUsageIncomplete = Boolean(prior && input.shorts > 0);
+    }
+    const ledgerId = journal.usageId;
     const usage = async () => {
       const entries = (await readBudget()).entries.filter(entry => entry.episodeId === ledgerId && entry.state !== "cache");
-      const counts = Object.fromEntries((["inputTokens", "audioTokens", "outputTokens", "thinkingTokens"] as const)
-        .map(key => [key, !entries.length ? 0 : entries.every(entry => entry[key] !== undefined)
-          ? entries.reduce((sum, entry) => sum + (entry[key] ?? 0), 0) : null]));
-      return { ...counts, geminiRequestsRecorded: entries.length, estimatedApiYen: entries.every(entry => entry.estimate !== undefined)
-        ? entries.reduce((sum, entry) => sum + (entry.estimate ?? 0), 0) : null };
+      // Uploads and file-readiness requests do not return generation tokens.
+      const generations = entries.filter(entry => entry.model);
+      const noGemini = input.shorts === 0;
+      const sum = (rows: typeof entries, field: "inputTokens" | "audioTokens" | "outputTokens" | "thinkingTokens" | "estimate") => {
+        if (noGemini) return 0;
+        if (journal.legacyUsageIncomplete || !rows.length || rows.some(row => row[field] === undefined)) return null;
+        return rows.reduce((total, row) => total + (row[field] ?? 0), 0);
+      };
+      const estimate = sum(entries, "estimate");
+      return {
+        inputTokens: sum(generations, "inputTokens"), audioTokens: sum(generations, "audioTokens"),
+        outputTokens: sum(generations, "outputTokens"), thinkingTokens: sum(generations, "thinkingTokens"),
+        geminiRequestsRecorded: entries.length,
+        estimatedApiYen: estimate === null ? null : estimate / scale,
+      };
     };
     const sendPendingFailure = async (deadline: AbortSignal) => {
       const pending = journal.pendingFailure;

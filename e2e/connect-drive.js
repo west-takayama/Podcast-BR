@@ -63,6 +63,7 @@ const answer = value => ({ candidates: [{ content: { parts: [{ text: JSON.string
     let expire = false;
     let sourceDenied = v3;
     let readReport = 0;
+    let geminiRequests = 0;
     let sourceBytes = readFileSync(path);
     const files = new Map(), uploads = new Map(), generations = [], unexpected = [];
     const cors = {
@@ -127,15 +128,18 @@ const answer = value => ({ candidates: [{ content: { parts: [{ text: JSON.string
 
     await page.route("**/generativelanguage.googleapis.com/**", route => {
       const req = route.request();
+      geminiRequests++;
       if (req.url().includes("/upload/")) return route.fulfill({ json: { file: { name: "files/mock", uri: "https://example.invalid/audio", state: "ACTIVE" } } });
       if (req.url().includes(":generateContent")) {
         const prompt = req.postDataJSON().contents[0].parts.at(-1).text;
         assert.ok(!prompt.includes("Spotify掲載用"));
         const captions = prompt.includes("segments");
         generations.push(captions ? "caption" : "clips");
-        return route.fulfill({ json: answer(captions
+        return route.fulfill({ json: { ...answer(captions
           ? { segments: [{ startMs: 0, endMs: 900, speaker: "A", text: "合成での字幕", emphasis: [], needsReview: false }] }
-          : { clips: [{ start: 0, end: 5, hook: "模擬候補", why: "模擬" }] }) });
+          : { clips: [{ start: 0, end: 5, hook: "模擬候補", why: "模擬" }] }),
+          usageMetadata: { promptTokenCount: 100, ...(captions ? {} : { candidatesTokenCount: 20 }) },
+        } });
       }
       unexpected.push(req.url());
       return route.abort();
@@ -176,6 +180,9 @@ const answer = value => ({ candidates: [{ content: { parts: [{ text: JSON.string
       const detail = JSON.parse(failure.bytes);
       assert.equal(detail.stage, "source-access");
       assert.equal(detail.code, "source-access-required");
+      assert.equal(detail.usage.geminiRequestsRecorded, 0);
+      assert.equal(detail.usage.estimatedApiYen, null);
+      assert.equal(detail.usage.inputTokens, null);
       assert.ok(Number.isFinite(detail.elapsedMs));
       assert.ok(Number.isFinite(detail.stageElapsedMs));
       await page.locator("#grant-source").click();
@@ -215,6 +222,11 @@ const answer = value => ({ candidates: [{ content: { parts: [{ text: JSON.string
     assert.equal(receipt.storage, "complete");
     assert.equal(receipt.title, instruction.title);
     assert.equal(receipt.description, instruction.description);
+    assert.ok(geminiRequests > 0);
+    assert.equal(receipt.usage.geminiRequestsRecorded, geminiRequests);
+    assert.equal(receipt.usage.inputTokens, 200);
+    assert.equal(receipt.usage.outputTokens, null);
+    assert.equal(receipt.usage.estimatedApiYen, null);
     assert.deepEqual(receipt.outputs.map(item => item.role), ["short-1", "feature"]);
     assert.equal(receipt.outputs[0].driveFileId, firstId);
     assert.deepEqual(generations, ["clips", "caption"]);

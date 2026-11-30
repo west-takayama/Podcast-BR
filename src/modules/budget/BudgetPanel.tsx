@@ -6,6 +6,9 @@ import { recordActual, updateBudget } from "./store";
 
 const jpy = new Intl.NumberFormat("ja-JP", { style: "currency", currency: "JPY", maximumFractionDigits: 4 });
 const yen = (amount: number) => jpy.format(amount / scale);
+const estimatedYen = (report: ReturnType<typeof summarize>) =>
+  report.current.some(entry => entry.state !== "cache" && entry.estimate !== undefined)
+    ? yen(report.estimated) : "未取得";
 const time = (at: number) => new Date(at).toLocaleString("ja-JP", { timeZone: "Asia/Tokyo" });
 const localDateTime = (at: number) => new Date(at + 9 * 3_600_000).toISOString().slice(0, 16);
 const stateNames: Record<LedgerEntry["state"], string> = {
@@ -104,7 +107,7 @@ function BudgetView({ state }: { state: BudgetState }) {
       <p>{totals.month}（日本時間） · 月間上限 2,000円</p>
       <dl>
         <dt>今日のGemini推定額（判明分）</dt><dd>{yen(totals.today)}</dd>
-        <dt>今月のGemini推定額（判明分）</dt><dd>{yen(totals.estimated)}</dd>
+        <dt>今月のGemini推定額（判明分）</dt><dd>{estimatedYen(totals)}</dd>
         <dt>今月のGemini実請求・確認額</dt><dd>{totals.actual ? `${yen(totals.actual.amount)}（${time(totals.actual.through)}まで）` : "未登録"}</dd>
         <dt>今月のその他の運営費</dt><dd>{yen(totals.operating)}</dd>
         <dt>通信中の予約・未確定（過去月分を含む）</dt><dd>{yen(totals.pending)} / {yen(totals.unknown)}</dd>
@@ -168,7 +171,7 @@ function BudgetView({ state }: { state: BudgetState }) {
       <label>対象月<select value={selectedMonth} onChange={e => { setMonth(e.target.value); setShowAll(false); }}>
         {months.map(month => <option key={month}>{month}</option>)}
       </select></label>
-      <p>Gemini推定額 {yen(report.estimated)} / 実請求・確認額 {report.actual ? yen(report.actual.amount) : "未登録"} / その他 {yen(report.operating)}</p>
+      <p>Gemini推定額（判明分） {estimatedYen(report)} / 実請求・確認額 {report.actual ? yen(report.actual.amount) : "未登録"} / その他 {yen(report.operating)}</p>
       <details className="fold">
         <summary>Google側の実請求・確認額を登録</summary>
         <form onSubmit={saveActual}>

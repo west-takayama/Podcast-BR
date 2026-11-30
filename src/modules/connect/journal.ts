@@ -6,6 +6,8 @@ import type { Clip } from "../../lib/gemini";
 export type SavedOutput = { driveFileId: string; sha256: string; bytes: number; mime: string };
 type Output = { id: string; body?: Blob; captions?: DisplayCue[]; opfs?: string; saved?: SavedOutput; elapsedMs?: number; manifestId?: string; manifest?: SavedOutput; publisher?: { candidateId: string; versionId: string; startMs: number; endMs: number } };
 export type Journal = {
+  usageId?: string;
+  legacyUsageIncomplete?: boolean;
   input: Instruction; folderId: string; startedAt?: number; pendingFailure?: { id?: string; detail: FailureDetail; body?: Blob }; startReport?: { id: string; body: Blob; saved?: SavedOutput }; clips?: Clip[]; outputs: Record<string, Output>;
   receipt?: { id: string; body: Blob; saved?: SavedOutput };
 };
