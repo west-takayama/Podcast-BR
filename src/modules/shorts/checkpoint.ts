@@ -1,3 +1,4 @@
+import type { ShortResolution } from "../../lib/video/profiles";
 import type { ShortParent } from "../video/feature";
 import { parseTimestamp } from "../../lib/id3";
 import type { CaptionCue } from "../../lib/video/captionAlignment";
@@ -26,7 +27,7 @@ export type ShortsCheckpoint = {
   speakerLinks: Record<number, Record<string, string>>;
   videos: Record<number, ShortVideo>;
   withCaptions: boolean;
-  resolution: 720 | 1080;
+  resolution: ShortResolution;
 };
 
 export function sourceClipRange(

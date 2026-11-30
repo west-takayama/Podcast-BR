@@ -1,3 +1,4 @@
+import type { VideoProfile } from "../../lib/video/profiles";
 import type { Instruction } from "./contract";
 import type { FailureDetail } from "./failure";
 import type { DisplayCue } from "../../lib/video/captionAlignment";
@@ -7,6 +8,7 @@ export type SavedOutput = { driveFileId: string; sha256: string; bytes: number; 
 type Output = { id: string; body?: Blob; captions?: DisplayCue[]; opfs?: string; saved?: SavedOutput; elapsedMs?: number; manifestId?: string; manifest?: SavedOutput; publisher?: { candidateId: string; versionId: string; startMs: number; endMs: number } };
 export type Journal = {
   usageId?: string;
+  videoProfile?: VideoProfile | "legacy" | "standard";
   aiAudio?: UploadedAudio;
   copy?: { title?: string; description?: string; social?: string };
   legacyUsageIncomplete?: boolean;
