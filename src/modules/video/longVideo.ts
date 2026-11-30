@@ -1,7 +1,8 @@
 import { ALL_FORMATS, AudioSampleSink, AudioSampleSource, BlobSource, EncodedPacket, EncodedVideoPacketSource,
   Input, Mp4OutputFormat, Output, StreamTarget, canEncodeAudio } from "mediabunny";
 
-import { retroVideo } from "../../lib/video/profiles";
+import { measureStage } from "../../lib/timing";
+import { retroVideo, snsVideo } from "../../lib/video/profiles";
 
 export type VideoResolution = 360 | 480 | 720;
 const widths: Record<VideoResolution, number> = { 360: 640, 480: 854, 720: 1280 };
@@ -104,13 +105,14 @@ async function encodeStill(canvas: HTMLCanvasElement, height: VideoResolution, f
 }
 
 export async function generateLongVideo(args: {
-  file: File; title: string; number: string; cover?: Blob; height: VideoResolution; retro?: boolean;
+  file: File; title: string; number: string; cover?: Blob; height: VideoResolution; retro?: boolean; snsRetro?: boolean;
   signal: AbortSignal; onProgress: (progress: number) => void;
 }) {
   const { file, title, number, cover, signal, onProgress } = args;
-  const height = args.retro ? retroVideo.feature.height : args.height;
-  const fps = args.retro ? retroVideo.feature.fps : 24;
-  const videoBitrate = args.retro ? retroVideo.feature.bitrate : videoBitrates[height];
+  const profile = args.snsRetro ? snsVideo.feature : args.retro ? retroVideo.feature : undefined;
+  const height = profile?.height ?? args.height;
+  const fps = profile?.fps ?? 24;
+  const videoBitrate = profile?.bitrate ?? videoBitrates[height];
   const gopSize = fps * 2;
   signal.throwIfAborted();
   const storageUnsupported = () => new DOMException("このブラウザーは動画の保存領域に対応していません。編集済み音源は保存されています。", "NotSupportedError");
@@ -135,7 +137,9 @@ export async function generateLongVideo(args: {
     if (!nativeAac) throw new DOMException("このブラウザーはAAC書き出しに対応していません。編集済み音源は保存されています。対応する端末で本編を書き出してください。", "NotSupportedError");
     const duration = await track.computeDuration();
     if (!Number.isFinite(duration) || duration < 1 || duration > 12 * 3600) throw new Error("1秒以上12時間以内の音源を選択してください。");
-    const { gop, metadata } = await encodeStill(await coverFrame(title, number, height, cover), height, fps, videoBitrate, signal);
+    const canvas = await measureStage("video-draw", () => coverFrame(title, number, height, cover));
+    const { gop, metadata } = await measureStage("video-encode", () => encodeStill(canvas, height, fps, videoBitrate, signal));
+    canvas.width = canvas.height = 1;
     signal.throwIfAborted();
     writer = await handle.createWritable();
     const target = new StreamTarget(new WritableStream({

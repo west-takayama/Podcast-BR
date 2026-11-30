@@ -8,7 +8,7 @@ export type SavedOutput = { driveFileId: string; sha256: string; bytes: number; 
 type Output = { id: string; body?: Blob; captions?: DisplayCue[]; opfs?: string; saved?: SavedOutput; elapsedMs?: number; manifestId?: string; manifest?: SavedOutput; publisher?: { candidateId: string; versionId: string; startMs: number; endMs: number } };
 export type Journal = {
   usageId?: string;
-  videoProfile?: VideoProfile | "legacy";
+  videoProfile?: VideoProfile | "legacy" | "standard";
   aiAudio?: UploadedAudio;
   copy?: { title?: string; description?: string; social?: string };
   legacyUsageIncomplete?: boolean;

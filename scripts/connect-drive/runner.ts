@@ -117,8 +117,7 @@ function showInstruction(value?: Instruction, fileId?: string) {
     const direction = value.direction;
     const extra = direction ? [
       `制作プリセット ${presetNames[direction.preset]}`,
-      ...(shorts || feature ? [`映像 ${videoProfileNames[direction.videoProfile ?? "retro"]}`,
-        ...(!direction.videoProfile || direction.videoProfile === "retro" ? ["TikTok・Reels用は本部の指示でSNS向け高画質を選択してください。"] : [])] : []),
+      ...(shorts || feature ? [`映像 ${videoProfileNames[direction.videoProfile ?? "sns"]}（再開時は元の設定を維持）`] : []),
       `MP3 ${direction.outputs.mp3 ? "あり" : "なし"} / タイトル生成 ${direction.outputs.title ? "あり" : "なし"} / 説明文生成 ${direction.outputs.description ? "あり" : "なし"} / SNS投稿文 ${direction.outputs.social ? "あり" : "なし"}`,
       ...(direction.theme ? [`選定テーマ ${direction.theme}`] : []),
       ...direction.ranges.map(range => `指定区間 ${range.startMs / 1000}〜${range.endMs / 1000}秒`),

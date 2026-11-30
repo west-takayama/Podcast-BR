@@ -1,4 +1,4 @@
-import { snsVideo } from "../../lib/video/profiles";
+import type { ShortResolution } from "../../lib/video/profiles";
 import { ConnectFailure, ConnectRunFailure, connectErrorCode, type ConnectStage } from "./failure";
 import { findClips } from "../editorial/analysis";
 import { generateDirectedCopy, isAudioUsable, transcribeRange, uploadEpisodeAudio, useDirectCaptionAudio } from "../../lib/gemini";
@@ -54,8 +54,10 @@ export async function runInstruction(input: Instruction, file: File | undefined,
     if (prior && (prior.folderId !== folderId || JSON.stringify(prior.input) !== JSON.stringify(input))) throw new Error("同じ配信回に異なる指示が登録されています。");
     if (prior?.receipt?.saved) return prior.receipt.saved;
     const journal: Journal = prior ?? { input, folderId, startedAt: Date.now(), outputs: {} };
-    const videoProfile = journal.videoProfile ??= direction?.videoProfile ?? (prior || !direction ? "legacy" : "retro");
-    const shortResolution = videoProfile === "retro" ? 360 : snsVideo.shortResolution;
+    const videoProfile = journal.videoProfile ??= !direction || prior ? direction?.videoProfile ?? "legacy"
+      : direction.videoProfile === "high" ? "high" : "standard";
+    const shortResolution: ShortResolution = videoProfile === "standard" ? "sns"
+      : videoProfile === "retro" ? 360 : videoProfile === "high" ? 1080 : 720;
     const persist = () => connectStore(key, journal);
     const drive = connectDrive(folderId, token, signal);
     const sourceName = "connect-source-" + input.episodeId + "-" + input.jobId + "-" + input.sourceSha256;
@@ -205,7 +207,8 @@ export async function runInstruction(input: Instruction, file: File | undefined,
               stage("mp4-render");
               status("横長動画を生成しています。");
               const { generateLongVideo } = await import("../video/longVideo");
-              const result = await generateLongVideo({ file, title, number: input.number, height: videoProfile === "sns" ? snsVideo.featureHeight : 360, retro: videoProfile === "retro", signal,
+              const result = await generateLongVideo({ file, title, number: input.number, height: videoProfile === "sns" || videoProfile === "high" ? 720 : 360,
+                retro: videoProfile === "retro", snsRetro: videoProfile === "standard", signal,
                 onProgress: value => status("横長動画 " + Math.floor(value * 100) + "%") });
               output.opfs = result.file.name;
             } else {

@@ -20,8 +20,8 @@ export default function FeaturePanel({ session, openAudio }: { session?: Product
   const [number, setNumber] = useState("");
   const [planned, setPlanned] = useState("");
   const [cover, setCover] = useState<Blob>();
-  const [quality, setQuality] = useState<"retro" | VideoResolution>("retro");
-  const height = quality === "retro" ? 360 : quality;
+  const [quality, setQuality] = useState<"sns" | "retro" | VideoResolution>("sns");
+  const height = typeof quality === "number" ? quality : 360;
   const [result, setResult] = useState<Result>();
   const [confirm, setConfirm] = useState(false);
   const [reference, setReference] = useState("");
@@ -122,7 +122,7 @@ export default function FeaturePanel({ session, openAudio }: { session?: Product
       setConfirm(false); setResult(undefined); release(); setProgress(0);
       outputStarted = true;
       const { generateLongVideo } = await import("./longVideo");
-      const exported = await generateLongVideo({ file: session.edited.file, title: title.trim(), number: number.trim(), cover, height, retro: quality === "retro",
+      const exported = await generateLongVideo({ file: session.edited.file, title: title.trim(), number: number.trim(), cover, height, retro: quality === "retro", snsRetro: quality === "sns",
         signal: controller.signal, onProgress: fraction => { setProgress(fraction); setStage("本編動画を書き出しています"); } });
       const url = URL.createObjectURL(exported.file);
       const current = { ...exported, url, digest: "", elapsed: 0, height, signature };
@@ -147,9 +147,9 @@ export default function FeaturePanel({ session, openAudio }: { session?: Product
         <label>回番号<input type="text" inputMode="numeric" value={number} onChange={event => { setNumber(event.target.value); setConfirm(false); }} /></label>
         <label>本編の配信予定（日本時間）<input type="datetime-local" value={planned} onChange={event => { setPlanned(event.target.value); setConfirm(false); }} /></label>
         <label>画質<select value={quality} onChange={event => {
-          setQuality(event.target.value === "retro" ? "retro" : Number(event.target.value) as VideoResolution);
+          setQuality(event.target.value === "retro" || event.target.value === "sns" ? event.target.value : Number(event.target.value) as VideoResolution);
           setConfirm(false);
-        }}><option value="retro">640 × 360・15fps（RETRO STANDARD）</option><option value={360}>360p・24fps（従来）</option><option value={480}>480p・24fps</option><option value={720}>720p・24fps（高画質）</option></select></label>
+        }}><option value="sns">RETRO STANDARD（YouTube向け・640 × 360・24fps）</option><option value="retro">640 × 360・15fps（確認用）</option><option value={360}>360p・24fps（従来）</option><option value={480}>480p・24fps</option><option value={720}>720p・24fps（高画質）</option></select></label>
         <button onClick={() => void run(saveMetadata)}>回番号・タイトル・予定を保存</button>
         <button className="primary" disabled={!session?.edited} onClick={() => void run(generate)}>YouTube本編を書き出す</button>
       </fieldset>

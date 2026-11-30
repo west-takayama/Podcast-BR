@@ -31,7 +31,7 @@ import {
 } from "mediabunny";
 import { chooseClipCapability, type ClipCapability } from "./capability";
 export type { ClipCapability } from "./capability";
-import { retroVideo, shortHeight, type ShortResolution } from "./profiles";
+import { retroVideo, snsVideo, shortHeight, type ShortResolution } from "./profiles";
 import type { TranscriptSegment } from "../gemini";
 import { parseTimestamp } from "../id3";
 import { wrapJapanese } from "../image";
@@ -40,7 +40,7 @@ import { wrapJapanese } from "../image";
 export const CLIP_WIDTH = 1080;
 export const CLIP_HEIGHT = 1920;
 function clipProfile(resolution: ShortResolution) {
-  return resolution === 360 ? retroVideo.short
+  return resolution === "sns" ? snsVideo.short : resolution === 360 ? retroVideo.short
     : { width: resolution, height: shortHeight(resolution), fps: 30, bitrate: QUALITY_HIGH };
 }
 const CLIP_AUDIO_RATE = 48_000;
@@ -80,7 +80,7 @@ export interface ClipOptions {
  * SNS 投稿向けの H.264 + AAC を優先し、端末が対応しなければ WebM を選ぶ。
  * 実際の書き出しと同じ解像度・ビットレート・音声サンプルレートで確認する。
  */
-export async function detectCapability(resolution: ShortResolution = 360): Promise<ClipCapability | null> {
+export async function detectCapability(resolution: ShortResolution = "sns"): Promise<ClipCapability | null> {
   if (typeof VideoEncoder === "undefined" || typeof AudioEncoder === "undefined") return null;
   try {
     const { width, height, bitrate } = clipProfile(resolution);
@@ -948,6 +948,7 @@ export async function renderClip(opts: ClipOptions): Promise<Blob> {
   const input = new Input({ formats: ALL_FORMATS, source: new BlobSource(opts.recording) });
   let output: Output | undefined;
   let canvas: HTMLCanvasElement | undefined;
+  let reducedCanvas: HTMLCanvasElement | undefined;
   let drawingMs = 0;
   let encodingMs = 0;
   let completed = false;
@@ -969,13 +970,23 @@ export async function renderClip(opts: ClipOptions): Promise<Blob> {
     const drawing = { textLayouts: new Map<string, TextLayout>() };
 
     canvas = document.createElement("canvas");
-    const resolution = opts.resolution ?? 360;
+    const resolution = opts.resolution ?? "sns";
     const { width, height, fps, bitrate } = clipProfile(resolution);
-    const scale = width / CLIP_WIDTH;
+    const reduced = resolution === "sns";
+    const drawFps = reduced ? retroVideo.short.fps : fps;
     canvas.width = width;
     canvas.height = height;
-    const ctx = canvas.getContext("2d", { alpha: false });
+    const outputCtx = canvas.getContext("2d", { alpha: false });
+    if (!outputCtx) throw new Error("描画できませんでした");
+    if (reduced) {
+      reducedCanvas = document.createElement("canvas");
+      reducedCanvas.width = retroVideo.short.width;
+      reducedCanvas.height = retroVideo.short.height;
+      outputCtx.imageSmoothingQuality = "low";
+    }
+    const ctx = reducedCanvas ? reducedCanvas.getContext("2d", { alpha: false }) : outputCtx;
     if (!ctx) throw new Error("描画できませんでした");
+    const scale = (reducedCanvas?.width ?? width) / CLIP_WIDTH;
     ctx.scale(scale, scale);
 
     const cap = opts.capability ?? (await detectCapability(resolution));
@@ -1000,13 +1011,32 @@ export async function renderClip(opts: ClipOptions): Promise<Blob> {
     audioSource.close();
 
     const totalFrames = Math.ceil(duration * fps - 1e-7);
+    const framesPerDraw = fps / drawFps;
+    const draws = Math.ceil(totalFrames / framesPerDraw);
+    const drawAndEncode = async (index: number, frame?: Frame | null) => {
+      signal?.throwIfAborted();
+      const first = index * framesPerDraw;
+      const drawStarted = performance.now();
+      drawFrame(ctx, opts, captions, levels, first / fps, duration, frame, drawing);
+      if (reducedCanvas) outputCtx.drawImage(reducedCanvas, 0, 0, width, height);
+      drawingMs += performance.now() - drawStarted;
+      const encodeStarted = performance.now();
+      try {
+        for (let i = first; i < Math.min(first + framesPerDraw, totalFrames); i++) {
+          signal?.throwIfAborted();
+          const t = i / fps;
+          await videoSource.add(t, Math.min(1 / fps, duration - t));
+        }
+      } finally {
+        encodingMs += performance.now() - encodeStarted;
+      }
+      if (index % 15 === 0) onProgress?.(0.25 + 0.7 * (index / draws));
+    };
 
     if (frameSink) {
-      // 元動画のコマを1枚ずつ受け取りながら書き出す。
-      // samplesAtTimestamps は時刻が昇順なら各パケットを一度しかデコードしないので、
-      // 1コマずつ getSample を呼ぶより桁違いに速い。
+      // Sample and draw only the frames the profile actually uses.
       const firstVideoTime = await videoTrack!.getFirstTimestamp();
-      const stamps = Array.from({ length: totalFrames }, (_, i) => Math.max(firstVideoTime, startSec + i / fps));
+      const stamps = Array.from({ length: draws }, (_, i) => Math.max(firstVideoTime, startSec + i / drawFps));
       let i = 0;
       let previous: VideoSample | null = null;
       try {
@@ -1015,43 +1045,18 @@ export async function renderClip(opts: ClipOptions): Promise<Blob> {
             previous?.close();
             previous = sample;
           }
-          signal?.throwIfAborted();
-          const t = i / fps;
           const frame = previous ? {
             width: previous.displayWidth,
             height: previous.displayHeight,
             image: previous.toCanvasImageSource(),
           } : null;
-          const drawStarted = performance.now();
-          drawFrame(ctx, opts, captions, levels, t, duration, frame, drawing);
-          drawingMs += performance.now() - drawStarted;
-          const encodeStarted = performance.now();
-          try {
-            await videoSource.add(t, Math.min(1 / fps, duration - t));
-          } finally {
-            encodingMs += performance.now() - encodeStarted;
-          }
-          if (i % 15 === 0) onProgress?.(0.25 + 0.7 * (i / totalFrames));
-          i++;
+          await drawAndEncode(i++, frame);
         }
       } finally {
         previous?.close();
       }
     } else {
-      for (let i = 0; i < totalFrames; i++) {
-        signal?.throwIfAborted();
-        const t = i / fps;
-        const drawStarted = performance.now();
-        drawFrame(ctx, opts, captions, levels, t, duration, undefined, drawing);
-        drawingMs += performance.now() - drawStarted;
-        const encodeStarted = performance.now();
-        try {
-          await videoSource.add(t, Math.min(1 / fps, duration - t));
-        } finally {
-          encodingMs += performance.now() - encodeStarted;
-        }
-        if (i % 15 === 0) onProgress?.(0.25 + 0.7 * (i / totalFrames));
-      }
+      for (let i = 0; i < draws; i++) await drawAndEncode(i);
     }
     await measureStage("video-finalize", async () => {
       videoSource.close();
@@ -1072,5 +1077,6 @@ export async function renderClip(opts: ClipOptions): Promise<Blob> {
     input.dispose();
     if (output?.state === "started") await output.cancel().catch(() => {});
     if (canvas) canvas.width = canvas.height = 1;
+    if (reducedCanvas) reducedCanvas.width = reducedCanvas.height = 1;
   }
 }

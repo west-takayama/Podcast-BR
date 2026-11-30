@@ -9,10 +9,10 @@ const origin = process.env.RETRO_ORIGIN || "http://127.0.0.1:4375";
 const rounds = Number(process.env.RETRO_ROUNDS || 3);
 const duration = Number(process.env.RETRO_SECONDS || 30);
 const profiles = [
-  { name: "short-previous", short: true, resolution: 1080, width: 1080, height: 1920, fps: 30 },
-  { name: "short-retro", short: true, resolution: 360, width: 360, height: 640, fps: 15 },
+  { name: "short-direct", short: true, resolution: 720, width: 720, height: 1280, fps: 30 },
+  { name: "short-retro-sns", short: true, resolution: "sns", width: 720, height: 1280, fps: 30 },
   { name: "feature-previous", height: 360, width: 640, fps: 24 },
-  { name: "feature-retro", height: 360, width: 640, fps: 15, retro: true },
+  { name: "feature-retro-sns", height: 360, width: 640, fps: 24, snsRetro: true },
 ];
 
 async function resources(cdp) {
@@ -61,17 +61,23 @@ async function resources(cdp) {
           const sampler = setInterval(() => {
             void resources(cdp).then(value => { peak = Math.max(peak, value.rssKiB); }).catch(() => {});
           }, 100);
-          const ms = await page.evaluate(async ({ profile, duration }) => {
+          const timings = await page.evaluate(async ({ profile, duration }) => {
             const file = document.querySelector("#fixture").files[0];
             const { renderClip } = await import("/src/lib/video/clip.ts");
             const { generateLongVideo } = await import("/src/modules/video/longVideo.ts");
+            const { getTimings, clearTimings } = await import("/src/lib/timing.ts");
+            const logo = profile.short ? await fetch("/icon-192.png").then(r => r.blob()).then(createImageBitmap) : undefined;
+            clearTimings();
             const started = performance.now();
             window.output = profile.short ? await renderClip({ recording: file, startSec: 0, endSec: duration,
-              resolution: profile.resolution, hook: "字幕の視認性", showName: "BRIDGE RADIO", accent: "#ffd400",
+              resolution: profile.resolution, logo, hook: "字幕の視認性", showName: "BRIDGE RADIO", accent: "#ffd400",
               captionCues: [{ atSec: 0.5, endSec: 4, text: "同じ素材で字幕を比較します", speaker: "話者A" }],
             }) : (await generateLongVideo({ file, title: "同一素材で書き出し比較", number: "42", height: profile.height,
-              retro: profile.retro, signal: new AbortController().signal, onProgress() {} })).file;
-            return performance.now() - started;
+              snsRetro: profile.snsRetro, signal: new AbortController().signal, onProgress() {} })).file;
+            logo?.close();
+            const elapsed = performance.now() - started;
+            const stage = name => getTimings().find(entry => entry.stage === name)?.durationMs;
+            return { ms: Math.round(elapsed), drawMs: stage("video-draw"), encodeMs: stage("video-encode") };
           }, { profile, duration }).finally(() => clearInterval(sampler));
           const after = await resources(cdp);
           const destination = join(dir, profile.name + ".mp4");
@@ -96,7 +102,7 @@ async function resources(cdp) {
           if (!audioHashes.has(key)) audioHashes.set(key, pcm.toString());
           assert.equal(pcm.toString(), audioHashes.get(key));
           assert.deepEqual(external, []);
-          console.log(JSON.stringify({ profile: profile.name, round: round + 1, ms: Math.round(ms), bytes: Number(format.size),
+          console.log(JSON.stringify({ profile: profile.name, round: round + 1, ...timings, bytes: Number(format.size),
             cpuSec: +(after.cpu - before.cpu).toFixed(3), peakDeltaKiB: Math.max(peak, after.rssKiB) - before.rssKiB,
             frames: Number(video.nb_frames), audioHash: pcm.toString().trim() }));
         } finally { await browser.close(); }

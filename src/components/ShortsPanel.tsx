@@ -140,7 +140,7 @@ export default function ShortsPanel({ settings, previousTitles, onModelChanged, 
   const [frames, setFrames] = useState<Record<number, CoverCandidate[]>>({});
   const [covers, setCovers] = useState<Record<number, Cover>>({});
   const [withCaptions, setWithCaptions] = useState(!existing || !!settings.apiKey || !!existing.transcript?.length);
-  const [resolution, setResolution] = useState<ShortResolution>(360);
+  const [resolution, setResolution] = useState<ShortResolution>("sns");
   const [cap, setCap] = useState<ClipCapability | null | undefined>(undefined);
   const [shareStatus, setShareStatus] = useState("");
   const previousArchiveBackground = useRef(existing?.background);
@@ -1140,13 +1140,14 @@ export default function ShortsPanel({ settings, previousTitles, onModelChanged, 
 
           <label>
                 次の書き出しの画質
-                <select value={resolution} onChange={event => setResolution(Number(event.target.value) as ShortResolution)}>
-                  <option value={360}>360 × 640・15fps（RETRO STANDARD）</option>
-                  <option value={720}>720 × 1280・30fps（SNS向け）</option>
+                <select value={resolution} onChange={event => setResolution(event.target.value === "sns" ? "sns" : Number(event.target.value) as ShortResolution)}>
+                  <option value="sns">RETRO STANDARD（SNS対応・720 × 1280）</option>
+                  <option value={360}>360 × 640・15fps（確認用）</option>
+                  <option value={720}>720 × 1280・30fps（直接描画）</option>
                   <option value={1080}>1080 × 1920・30fps（高画質）</option>
                 </select>
               </label>
-          {resolution === 360 && <p className="muted">TikTok・Reelsへの投稿用は720 × 1280・30fpsを選んでください。</p>}
+          {resolution === 360 && <p className="muted">投稿用はRETRO STANDARD（SNS対応）を選んでください。</p>}
           {cap && (
             <>
               {withCaptions && !lines && (

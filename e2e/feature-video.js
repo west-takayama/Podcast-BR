@@ -114,7 +114,7 @@ const audio = execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", `sine=
       const picture = probe.streams.find(stream => stream.codec_type === "video");
       const sound = probe.streams.find(stream => stream.codec_type === "audio");
       assert.deepEqual([picture.codec_name, picture.width, picture.height, picture.r_frame_rate, picture.nb_frames],
-        ["h264", 640, 360, "15/1", "60"]);
+        ["h264", 640, 360, "24/1", "96"]);
       assert.equal(sound.codec_name, "aac");
       assert.deepEqual([sound.profile, sound.sample_rate, sound.channels], ["LC", inputRate === 24000 ? "48000" : "44100", 1]);
       assert.ok(Math.abs(Number(picture.duration) - Number(sound.duration)) < 0.05);

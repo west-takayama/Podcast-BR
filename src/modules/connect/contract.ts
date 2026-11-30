@@ -46,7 +46,7 @@ export function parseInstruction(raw: unknown): Instruction {
     }
     if (!Object.values(outputs).some(Boolean)) return invalid();
     const videoProfile = source.videoProfile;
-    if (videoProfile !== undefined && videoProfile !== "retro" && videoProfile !== "sns") return invalid();
+    if (videoProfile !== undefined && videoProfile !== "retro" && videoProfile !== "sns" && videoProfile !== "high") return invalid();
     const theme = source.shortTheme;
     if (theme !== undefined && (typeof theme !== "string" || !theme.trim() || theme.length > 300 || !outputs.shorts)) return invalid();
     const ranges = source.shortRanges === undefined ? [] : source.shortRanges;
