@@ -11,7 +11,7 @@ import { getFeature, updateFeature } from "./store";
 import type { VideoResolution } from "./longVideo";
 
 type Result = { file: File; digest: string; url: string; duration: number; elapsed: number; height: VideoResolution; signature: string };
-export default function FeaturePanel({ session, openAudio }: { session?: ProductionSession; openAudio: () => void }) {
+export default function FeaturePanel({ session, openAudio, bgm, onBgmChange }: { session?: ProductionSession; openAudio: () => void; bgm: boolean; onBgmChange: (value: boolean) => void }) {
   const id = session?.id;
   const editedRevision = session?.edited?.id;
   const feature = useFeature(id);
@@ -95,7 +95,7 @@ export default function FeaturePanel({ session, openAudio }: { session?: Product
     <p>制作中のエピソードとAUDIOで編集済みの本編を準備してください。</p><button onClick={openAudio}>音声制作を開く</button></section>;
 
   const locked = !!feature.handoff;
-  const signature = JSON.stringify([title.trim(), number.trim(), planned, quality, editedRevision]);
+  const signature = JSON.stringify([title.trim(), number.trim(), planned, quality, editedRevision, bgm]);
   const resultMatches = result?.signature === signature;
   const handoffDigest = feature.approval?.sourceRevision !== editedRevision ? undefined : resultMatches && result?.digest === feature.approval?.digest ? result.digest : savedUrl ? feature.approval?.digest : undefined;
   const metadataMatches = title.trim() === feature.title && number.trim() === feature.number && planned === feature.plannedAt;
@@ -122,7 +122,7 @@ export default function FeaturePanel({ session, openAudio }: { session?: Product
       setConfirm(false); setResult(undefined); release(); setProgress(0);
       outputStarted = true;
       const { generateLongVideo } = await import("./longVideo");
-      const exported = await generateLongVideo({ file: session.edited.file, title: title.trim(), number: number.trim(), cover, height, retro: quality === "retro", snsRetro: quality === "sns",
+      const exported = await generateLongVideo({ file: session.edited.file, title: title.trim(), number: number.trim(), cover, height, retro: quality === "retro", snsRetro: quality === "sns", bgm,
         signal: controller.signal, onProgress: fraction => { setProgress(fraction); setStage("本編動画を書き出しています"); } });
       const url = URL.createObjectURL(exported.file);
       const current = { ...exported, url, digest: "", elapsed: 0, height, signature };
@@ -150,6 +150,10 @@ export default function FeaturePanel({ session, openAudio }: { session?: Product
           setQuality(event.target.value === "retro" || event.target.value === "sns" ? event.target.value : Number(event.target.value) as VideoResolution);
           setConfirm(false);
         }}><option value="sns">RETRO STANDARD（YouTube向け・640 × 360・24fps）</option><option value="retro">640 × 360・15fps（確認用）</option><option value={360}>360p・24fps（従来）</option><option value={480}>480p・24fps</option><option value={720}>720p・24fps（高画質）</option></select></label>
+        <label className="check"><input type="checkbox" checked={bgm} onChange={event => {
+          onBgmChange(event.target.checked);
+          setConfirm(false);
+        }} />本編に微音BGMを入れる（試験）</label>
         <button onClick={() => void run(saveMetadata)}>回番号・タイトル・予定を保存</button>
         <button className="primary" disabled={!session?.edited} onClick={() => void run(generate)}>YouTube本編を書き出す</button>
       </fieldset>

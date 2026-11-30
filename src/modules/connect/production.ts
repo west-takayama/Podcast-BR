@@ -1,5 +1,6 @@
 import type { ShortResolution } from "../../lib/video/profiles";
 import { ConnectFailure, ConnectRunFailure, connectErrorCode, type ConnectStage } from "./failure";
+import { renderEpisodeMp3 } from "../audio/episodeMp3";
 import { findClips } from "../editorial/analysis";
 import { generateDirectedCopy, isAudioUsable, transcribeRange, uploadEpisodeAudio, useDirectCaptionAudio } from "../../lib/gemini";
 import { alignCues } from "../../lib/video/captionAlignment";
@@ -18,7 +19,7 @@ import { connectStore, executorId, instructionJournalKey, singleExecutor, type J
 
 const clipLib = () => import("../../lib/video/clip");
 
-function extract(file: File, settings: ReturnType<typeof loadSettings>, signal: AbortSignal, purpose: "ai" | "mp3-only") {
+function extract(file: File, settings: ReturnType<typeof loadSettings>, signal: AbortSignal) {
   signal.throwIfAborted();
   return new Promise<ArrayBuffer>((resolve, reject) => {
     const worker = new Worker(new URL("../../lib/encoder.worker.ts", import.meta.url), { type: "module" });
@@ -30,10 +31,10 @@ function extract(file: File, settings: ReturnType<typeof loadSettings>, signal: 
     signal.addEventListener("abort", abort, { once: true });
     worker.onerror = () => { stop(); reject(new Error("字幕・候補用の音声を変換できません。")); };
     worker.onmessage = ({ data }) => {
-      if (data.type === "done") { stop(); resolve(purpose === "ai" ? data.aiMp3 : data.mp3); }
+      if (data.type === "done") { stop(); resolve(data.aiMp3); }
       if (data.type === "error") { stop(); reject(new Error("字幕・候補用の音声を変換できません。")); }
     };
-    worker.postMessage({ file, purpose, bitrate: 128, dsp: { ...settings.dsp, trimSilence: false, highPass: false } });
+    worker.postMessage({ file, purpose: "ai", dsp: { ...settings.dsp, trimSilence: false, highPass: false } });
   });
 }
 
@@ -146,7 +147,7 @@ export async function runInstruction(input: Instruction, file: File | undefined,
           if (!journal.aiAudio || !isAudioUsable(journal.aiAudio)) {
             stage("candidate-audio");
             status("Gemini送信用の音声を準備しています。");
-            const mp3 = await extract(source, settings, signal, "ai");
+            const mp3 = await extract(source, settings, signal);
             stage("gemini-upload");
             journal.aiAudio = await withDeadline(signal, 45_000,
               deadline => uploadEpisodeAudio(settings.apiKey, mp3, status, undefined, deadline, "audio/mpeg", ledgerId));
@@ -161,7 +162,7 @@ export async function runInstruction(input: Instruction, file: File | undefined,
             const audio = direction ? await getAiAudio() : undefined;
             if (!settings.apiKey || await isPaidGeminiConfigured()) throw new ConnectFailure("gemini-settings", "候補選定には無料利用設定のGeminiキーが必要です。");
             stage("candidate-audio");
-            const mp3 = audio ? undefined : await extract(source, settings, signal, "ai");
+            const mp3 = audio ? undefined : await extract(source, settings, signal);
             stage("gemini-candidates");
             auto = (await findClips({ episodeId: ledgerId, mp3, audio, durationSec, apiKey: settings.apiKey,
               model: settings.model, onStatus: status, signal, shortTheme: direction?.theme, includeSocial: !direction, strictCandidates: !!direction }))
@@ -201,14 +202,13 @@ export async function runInstruction(input: Instruction, file: File | undefined,
             if (role === "mp3") {
               stage("mp3-render");
               status("MP3を準備しています。");
-              const bytes = file.type === "audio/mpeg" ? file : await extract(file, settings, signal, "mp3-only");
-              output.body = bytes instanceof Blob ? bytes : new Blob([bytes], { type: "audio/mpeg" });
+              output.body = await renderEpisodeMp3(file, direction?.bgm === true, signal);
             } else if (!clip) {
               stage("mp4-render");
               status("横長動画を生成しています。");
               const { generateLongVideo } = await import("../video/longVideo");
               const result = await generateLongVideo({ file, title, number: input.number, height: videoProfile === "sns" || videoProfile === "high" ? 720 : 360,
-                retro: videoProfile === "retro", snsRetro: videoProfile === "standard", signal,
+                retro: videoProfile === "retro", snsRetro: videoProfile === "standard", bgm: direction?.bgm === true, signal,
                 onProgress: value => status("横長動画 " + Math.floor(value * 100) + "%") });
               output.opfs = result.file.name;
             } else {

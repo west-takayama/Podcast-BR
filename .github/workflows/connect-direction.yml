@@ -2,7 +2,7 @@ name: CONNECT direction checks
 
 on:
   push:
-    branches: [development/connect-production-direction, development/retro-standard]
+    branches: [development/connect-production-direction, development/retro-standard, development/p16-subtle-bgm]
 
 permissions:
   contents: read
@@ -37,4 +37,5 @@ jobs:
           CONNECT_V3=1 node e2e/connect-drive.js
           node e2e/connect-drive.js
           FEATURE_DEV_URL="$CONNECT_ORIGIN" FEATURE_TEST_CODEC=1 FEATURE_TEST_WEBKIT_TIMING=1 node e2e/feature-video.js
+          FEATURE_DEV_URL="$CONNECT_ORIGIN" FEATURE_TEST_CODEC=1 FEATURE_TEST_WEBKIT_TIMING=1 FEATURE_TEST_BGM=1 node e2e/feature-video.js
           (cd e2e && node make-fixtures.js && node shorts-batch.js 4375)

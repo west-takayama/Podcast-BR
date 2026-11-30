@@ -76,6 +76,7 @@ export type { AudioReport };
 export default function App() {
   const [production, setProduction] = useState<ProductionSession>();
   const productionRef = useRef<ProductionSession>();
+  const [episodeBgm, setEpisodeBgm] = useState(false);
   const [productionError, setProductionError] = useState("");
   const sourceWrites = useRef(Promise.resolve());
   useEffect(() => {
@@ -917,7 +918,7 @@ export default function App() {
       {tab === "budget" && <BudgetPanel />}
       {tab === "analytics" && <AnalyticsPanel apiKey={settings.apiKey} model={settings.model} />}
       {tab === "publisher" && <PublisherPanel />}
-      {tab === "feature" && <FeaturePanel key={production?.id} session={production} openAudio={() => setTab("audio")} />}
+      {tab === "feature" && <FeaturePanel key={production?.id} session={production} openAudio={() => setTab("audio")} bgm={episodeBgm} onBgmChange={setEpisodeBgm} />}
       {tab === "podcast" && <PodcastPanel session={production} openAudio={() => setTab("audio")} />}
       {tab === "settings" && (
         <>
@@ -928,7 +929,7 @@ export default function App() {
 
       {productionError && (tab === "audio" || tab === "create") && <p role="status">{productionError}</p>}
 
-      {tab === "audio" && <AudioPanel original={production?.original} edited={production?.edited}
+      {tab === "audio" && <AudioPanel original={production?.original} edited={production?.edited} bgm={episodeBgm} onBgmChange={setEpisodeBgm}
         onImport={file => changeProductionSource(file, "edited")}
         onCreate={() => setTab("create")} />}
 

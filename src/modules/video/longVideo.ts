@@ -1,6 +1,7 @@
-import { ALL_FORMATS, AudioSampleSink, AudioSampleSource, BlobSource, EncodedPacket, EncodedVideoPacketSource,
+import { ALL_FORMATS, AudioSample, AudioSampleSink, AudioSampleSource, BlobSource, EncodedPacket, EncodedVideoPacketSource,
   Input, Mp4OutputFormat, Output, StreamTarget, canEncodeAudio } from "mediabunny";
 
+import { createQuietBgm } from "../../lib/audio/quietBgm";
 import { measureStage } from "../../lib/timing";
 import { retroVideo, snsVideo } from "../../lib/video/profiles";
 
@@ -105,7 +106,7 @@ async function encodeStill(canvas: HTMLCanvasElement, height: VideoResolution, f
 }
 
 export async function generateLongVideo(args: {
-  file: File; title: string; number: string; cover?: Blob; height: VideoResolution; retro?: boolean; snsRetro?: boolean;
+  file: File; title: string; number: string; cover?: Blob; height: VideoResolution; retro?: boolean; snsRetro?: boolean; bgm?: boolean;
   signal: AbortSignal; onProgress: (progress: number) => void;
 }) {
   const { file, title, number, cover, signal, onProgress } = args;
@@ -137,6 +138,7 @@ export async function generateLongVideo(args: {
     if (!nativeAac) throw new DOMException("このブラウザーはAAC書き出しに対応していません。編集済み音源は保存されています。対応する端末で本編を書き出してください。", "NotSupportedError");
     const duration = await track.computeDuration();
     if (!Number.isFinite(duration) || duration < 1 || duration > 12 * 3600) throw new Error("1秒以上12時間以内の音源を選択してください。");
+    const mix = args.bgm ? createQuietBgm(sampleRate, duration) : undefined;
     const canvas = await measureStage("video-draw", () => coverFrame(title, number, height, cover));
     const { gop, metadata } = await measureStage("video-encode", () => encodeStill(canvas, height, fps, videoBitrate, signal));
     canvas.width = canvas.height = 1;
@@ -174,7 +176,18 @@ export async function generateLongVideo(args: {
           first ??= sample.timestamp;
           sample.setTimestamp(sample.timestamp - first);
           end = Math.max(end, sample.timestamp + sample.duration);
-          await sound.add(sample);
+          if (mix) {
+            const planar = new Float32Array(sample.numberOfFrames * sample.numberOfChannels);
+            const planes = Array.from({ length: sample.numberOfChannels }, (_, planeIndex) => {
+              const data = planar.subarray(planeIndex * sample.numberOfFrames, (planeIndex + 1) * sample.numberOfFrames);
+              sample.copyTo(data, { planeIndex, format: "f32-planar" });
+              return data;
+            });
+            mix(planes, sample.numberOfFrames, Math.round(sample.timestamp * sampleRate));
+            const mixed = new AudioSample({ data: planar, format: "f32-planar", numberOfChannels: planes.length,
+              sampleRate, timestamp: sample.timestamp });
+            try { await sound.add(mixed); } finally { mixed.close(); }
+          } else await sound.add(sample);
           const boundary = Math.floor(end / 2) * 2;
           if (boundary > frameIndex / fps) {
             await emitFrames(boundary);
