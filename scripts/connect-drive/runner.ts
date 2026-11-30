@@ -1,9 +1,9 @@
 import { ConnectRunFailure } from "../../src/modules/connect/failure";
 import { chooseDriveItem, loadDriveLibraries, inspectDriveConfig, requestDriveToken, validDriveConfig, writeDriveConfig } from "../../src/lib/driveOAuth";
 import { DriveSaveError, verifyCandidateFolder } from "../../src/lib/driveSave";
-import type { Instruction } from "../../src/modules/connect/contract";
+import { presetNames, type Instruction } from "../../src/modules/connect/contract";
 import { connectDrive } from "../../src/modules/connect/drive";
-import { connectStore, executorId, type Journal } from "../../src/modules/connect/journal";
+import { connectStore, executorId, instructionJournalKey, type Journal } from "../../src/modules/connect/journal";
 import { runInstruction } from "../../src/modules/connect/production";
 
 const button = (id: string) => document.getElementById(id) as HTMLButtonElement;
@@ -113,8 +113,15 @@ function showInstruction(value?: Instruction, fileId?: string) {
   if (!value) summary.textContent = "";
   else {
     const { title, description, episodeId, jobId, shorts, feature, captions } = value;
+    const direction = value.direction;
+    const extra = direction ? [
+      `制作プリセット ${presetNames[direction.preset]}`,
+      `MP3 ${direction.outputs.mp3 ? "あり" : "なし"} / タイトル生成 ${direction.outputs.title ? "あり" : "なし"} / 説明文生成 ${direction.outputs.description ? "あり" : "なし"} / SNS投稿文 ${direction.outputs.social ? "あり" : "なし"}`,
+      ...(direction.theme ? [`選定テーマ ${direction.theme}`] : []),
+      ...direction.ranges.map(range => `指定区間 ${range.startMs / 1000}〜${range.endMs / 1000}秒`),
+    ] : [];
     summary.textContent = [title, description, `回ID ${episodeId} / ジョブ ${jobId}`,
-      `ショート 最大${shorts}本 / 横長 ${feature ? "あり" : "なし"} / 字幕 ${captions ? "あり" : "なし"}`].join("\n");
+      `ショート 最大${shorts}本 / 横長 ${feature ? "あり" : "なし"} / 字幕 ${captions ? "あり" : "なし"}`, ...extra].join("\n");
     status(value.executorId !== device ? "他の端末に割り当てられた指示です。"
       : value.sourceDriveId ? "確認後に制作を開始するとDrive音源を照合します。" : "照合用の配信音源を選択してください。");
   }
@@ -126,7 +133,7 @@ async function refreshJobs(signal: AbortSignal) {
   const selected = jobs.value;
   available = list.jobs;
   const options = await Promise.all(available.map(async ({ instruction: value }) => {
-    const journal = await connectStore<Journal>("episode:" + value.episodeId);
+    const journal = await connectStore<Journal>(instructionJournalKey(value));
     const mark = journal?.input.jobId !== value.jobId ? "" : journal.receipt?.saved ? " · 保存済み" : " · 再開可能";
     return new Option(`${value.title}（${value.jobId}）${mark}`, value.jobId);
   }));

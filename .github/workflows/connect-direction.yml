@@ -1,0 +1,36 @@
+name: CONNECT direction checks
+
+on:
+  push:
+    branches: [development/connect-production-direction]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: python -m pip install mutagen
+      - run: npm test
+      - run: npm run build && node scripts/check-public-build.mjs
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - run: npx playwright install --with-deps chromium
+      - name: Verify directed and legacy Drive jobs using mocks
+        env:
+          VITE_CONNECT_FOLDER_ID: fixture-connect-folder
+          CONNECT_ORIGIN: http://127.0.0.1:4375
+        run: |
+          npm run dev -- --mode private --host 127.0.0.1 --port 4375 --strictPort &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true' EXIT
+          curl --retry 10 --retry-connrefused -fsS "$CONNECT_ORIGIN/scripts/connect-drive/" >/dev/null
+          CONNECT_DIRECTION=1 node e2e/connect-drive.js
+          CONNECT_V3=1 node e2e/connect-drive.js
+          node e2e/connect-drive.js
