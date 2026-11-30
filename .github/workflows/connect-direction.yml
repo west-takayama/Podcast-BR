@@ -24,6 +24,7 @@ jobs:
       - run: npx playwright install --with-deps chromium
       - name: Verify directed and legacy Drive jobs using mocks
         env:
+          CONNECT_E2E: "1"
           VITE_CONNECT_FOLDER_ID: fixture-connect-folder
           CONNECT_ORIGIN: http://127.0.0.1:4375
         run: |
