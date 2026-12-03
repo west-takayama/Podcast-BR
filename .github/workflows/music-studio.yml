@@ -32,4 +32,4 @@ jobs:
           trap 'kill "$server" 2>/dev/null || true' EXIT
           curl --retry 10 --retry-connrefused -fsS "$MUSIC_ORIGIN/" >/dev/null
           node e2e/music-studio.js
-          (cd e2e && node make-fixtures.js && node unified-production.js 4396)
+          (cd e2e && node make-fixtures.js && UNIFIED_MUSIC_SMOKE=1 node unified-production.js 4396)
