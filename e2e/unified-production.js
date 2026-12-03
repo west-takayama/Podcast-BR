@@ -122,19 +122,23 @@ const candidates = {
         await namesAtStart.getByText("たそ", { exact: true }).waitFor();
         assert.equal(requestCount(), beforeLink);
         await selectEpisode(page);
+        const quality = page.getByLabel("次の書き出しの画質");
+        assert.equal(await quality.inputValue(), "sns", "production defaults to the RETRO SNS profile");
+        // Exercise the original subtitle test at its native pixel resolution.
+        await quality.selectOption("1080");
         await page.getByRole("button", { name: /推奨ショート動画をまとめて生成/ }).click();
         await page.getByRole("heading", { name: /書き出した動画\(2本\)/ }).waitFor({ timeout: 90000 });
         const videos = page.locator("video.card-preview");
         assert.equal(await videos.count(), 2);
         await videos.evaluateAll(elements => elements.forEach(video => { video.preload = "metadata"; video.load(); }));
-        await page.waitForFunction(() => [...document.querySelectorAll("video.card-preview")].every(v => v.videoWidth === 720 && v.videoHeight === 1280));
+        await page.waitForFunction(() => [...document.querySelectorAll("video.card-preview")].every(v => v.videoWidth === 1080 && v.videoHeight === 1920));
         // The source video encodes a solid blue frame. Audio-only exports use a dark background.
         const center = await videos.first().evaluate(async v => {
           await new Promise(resolve => { v.addEventListener("seeked", resolve, { once: true }); v.currentTime = 0.7; });
           const canvas = document.createElement("canvas");
           canvas.width = canvas.height = 1;
           const context = canvas.getContext("2d");
-          context.drawImage(v, v.videoWidth / 2 - 8, v.videoHeight / 2 - 8, 16, 16, 0, 0, 1, 1);
+          context.drawImage(v, 530, 950, 16, 16, 0, 0, 1, 1);
           return [...context.getImageData(0, 0, 1, 1).data];
         });
         assert.equal(center[2] > 100, source === video, `the video source must be used only for video input, pixel RGBA: ${center}`);
@@ -147,8 +151,7 @@ const candidates = {
             const canvas = document.createElement("canvas");
             canvas.width = 1080; canvas.height = 200;
             const context = canvas.getContext("2d");
-            const scale = video.videoWidth / 1080;
-            context.drawImage(video, 0, 1090 * scale, video.videoWidth, 200 * scale, 0, 0, 1080, 200);
+            context.drawImage(video, 0, 1090, 1080, 200, 0, 0, 1080, 200);
             const pixels = context.getImageData(0, 0, 1080, 200).data;
             let count = 0;
             for (let i = 0; i < pixels.length; i += 4) {
