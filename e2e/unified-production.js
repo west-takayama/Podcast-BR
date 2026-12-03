@@ -72,6 +72,10 @@ const candidates = {
         await page.getByRole("heading", { name: /ショートの候補/ }).waitFor();
         await page.getByText("文章を準備中です。ショートの編集を進められます。").waitFor();
         assert.equal(await page.getByText("ショートの背景画像（任意）").count(), source === video ? 0 : 1, "the video track should be detected");
+        const music = page.locator(".music-studio");
+        await music.getByText("MUSIC STUDIO", { exact: true }).click();
+        assert.ok(await music.getByRole("button", { name: "楽曲案を生成", exact: true }).isDisabled());
+        await music.getByText("MUSIC STUDIO", { exact: true }).click();
         assert.equal(uploads.length, 1);
         assert(uploads[0].mime === "audio/mpeg" && (uploads[0].bytes.subarray(0, 80).includes(Buffer.from("ID3")) || uploads[0].bytes[0] === 0xff), "only lightweight MP3 goes to Gemini");
         await page.getByRole("button", { name: "設定", exact: true }).click();
@@ -123,14 +127,14 @@ const candidates = {
         const videos = page.locator("video.card-preview");
         assert.equal(await videos.count(), 2);
         await videos.evaluateAll(elements => elements.forEach(video => { video.preload = "metadata"; video.load(); }));
-        await page.waitForFunction(() => [...document.querySelectorAll("video.card-preview")].every(v => v.videoWidth === 1080 && v.videoHeight === 1920));
+        await page.waitForFunction(() => [...document.querySelectorAll("video.card-preview")].every(v => v.videoWidth === 720 && v.videoHeight === 1280));
         // The source video encodes a solid blue frame. Audio-only exports use a dark background.
         const center = await videos.first().evaluate(async v => {
           await new Promise(resolve => { v.addEventListener("seeked", resolve, { once: true }); v.currentTime = 0.7; });
           const canvas = document.createElement("canvas");
           canvas.width = canvas.height = 1;
           const context = canvas.getContext("2d");
-          context.drawImage(v, 530, 950, 16, 16, 0, 0, 1, 1);
+          context.drawImage(v, v.videoWidth / 2 - 8, v.videoHeight / 2 - 8, 16, 16, 0, 0, 1, 1);
           return [...context.getImageData(0, 0, 1, 1).data];
         });
         assert.equal(center[2] > 100, source === video, `the video source must be used only for video input, pixel RGBA: ${center}`);
@@ -143,7 +147,8 @@ const candidates = {
             const canvas = document.createElement("canvas");
             canvas.width = 1080; canvas.height = 200;
             const context = canvas.getContext("2d");
-            context.drawImage(video, 0, 1090, 1080, 200, 0, 0, 1080, 200);
+            const scale = video.videoWidth / 1080;
+            context.drawImage(video, 0, 1090 * scale, video.videoWidth, 200 * scale, 0, 0, 1080, 200);
             const pixels = context.getImageData(0, 0, 1080, 200).data;
             let count = 0;
             for (let i = 0; i < pixels.length; i += 4) {

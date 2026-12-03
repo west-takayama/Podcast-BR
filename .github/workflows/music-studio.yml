@@ -20,9 +20,11 @@ jobs:
       - run: npm ci
       - run: npm test
       - run: npm run build && node scripts/check-public-build.mjs
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
       - name: Verify MUSIC STUDIO with synthetic text and a mocked Gemini
         env:
           E2E_CHROMIUM: /usr/bin/google-chrome
+          CONNECT_E2E: "1"
           MUSIC_ORIGIN: http://127.0.0.1:4396
         run: |
           npm run dev -- --host 127.0.0.1 --port 4396 --strictPort &
@@ -30,3 +32,4 @@ jobs:
           trap 'kill "$server" 2>/dev/null || true' EXIT
           curl --retry 10 --retry-connrefused -fsS "$MUSIC_ORIGIN/" >/dev/null
           node e2e/music-studio.js
+          (cd e2e && node make-fixtures.js && node unified-production.js 4396)
