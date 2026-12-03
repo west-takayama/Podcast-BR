@@ -731,17 +731,18 @@ export async function generateMusicDraft(options: {
 指定キーだけのJSONを返す。titlesは異なるタイトル3案、conceptは構成と狙い、stylePromptはSuno向け英語、keywordsは歌詞用のキーワード、themeは歌詞のテーマ、lyricsInstructionsはSunoで歌詞生成に使える日本語の指示文、lyricsはその場で作った日本語の完成歌詞、backgroundは制作背景、rightsReviewは公開前の確認事項。evidenceIdsは会話の番号を1〜4件返す。時刻や引用を出力しない。
 設定 ${JSON.stringify(settings)}
 会話 ${JSON.stringify(segments.map((segment, i) => ({ id: i + 1, text: segment.text })))}`;
-  const res = await measureStage("generation-request", () => withDeadline(signal, 90_000,
-    deadline => geminiFetch({ purpose: "music", model, episodeId, hasAudio: false },
+  return withDeadline(signal, 90_000, async deadline => {
+    const res = await measureStage("generation-request", () => geminiFetch({ purpose: "music", model, episodeId, hasAudio: false },
       `${API_BASE}/v1beta/models/${model}:generateContent`, {
         method: "POST", signal: deadline, headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
         body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }],
           generationConfig: { response_mime_type: "application/json", maxOutputTokens: 4096 } }),
-      })));
-  if (!res.ok) throwForStatus(res.status, await res.text(), "MUSIC STUDIO", apiKey);
-  return validateGeminiResponse(res, async () => {
-    const answer = answerFrom(await res.json(), "MUSIC STUDIO");
-    return parseMusicDraft(extractJson(answer.text, "MUSIC STUDIO", answer.finishReason), segments);
+      }));
+    if (!res.ok) throwForStatus(res.status, await res.text(), "MUSIC STUDIO", apiKey);
+    return validateGeminiResponse(res, async () => {
+      const answer = answerFrom(await res.json(), "MUSIC STUDIO");
+      return parseMusicDraft(extractJson(answer.text, "MUSIC STUDIO", answer.finishReason), segments);
+    });
   });
 }
 
