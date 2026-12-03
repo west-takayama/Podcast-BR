@@ -78,12 +78,6 @@ const candidates = {
         await music.getByText("MUSIC STUDIO", { exact: true }).click();
         assert.equal(uploads.length, 1);
         assert(uploads[0].mime === "audio/mpeg" && (uploads[0].bytes.subarray(0, 80).includes(Buffer.from("ID3")) || uploads[0].bytes[0] === 0xff), "only lightweight MP3 goes to Gemini");
-        if (process.env.UNIFIED_MUSIC_SMOKE === "1") {
-          releaseSpotify();
-          await page.getByText("Spotify確認用", { exact: true }).waitFor();
-          assert.equal(generations.length, 2, "viewing MUSIC STUDIO does not trigger a request");
-          continue;
-        }
         await page.getByRole("button", { name: "設定", exact: true }).click();
         await page.getByRole("button", { name: "作成", exact: true }).click();
         await page.getByRole("button", { name: /次の候補/ }).click();
@@ -211,9 +205,7 @@ const candidates = {
         await ctx.close();
       }
     }
-    console.log(process.env.UNIFIED_MUSIC_SMOKE === "1"
-      ? "OK: MUSIC STUDIO appears in audio/video analysis without generating"
-      : "OK: unified audio/video picker, shared analysis, concurrent editing, captions, bulk speaker names, swap/color, per-clip linking, 9:16 outputs, history");
+    console.log("OK: unified audio/video picker, shared analysis, concurrent editing, captions, bulk speaker names, swap/color, per-clip linking, 9:16 outputs, history and MUSIC STUDIO");
   } finally {
     await browser.close();
     rmSync(temp, { recursive: true, force: true });
