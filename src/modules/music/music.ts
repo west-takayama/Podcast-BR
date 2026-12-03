@@ -12,13 +12,31 @@ export const musicFields = {
   rightsReview: "権利・個人情報の確認事項",
 } as const;
 
-export type MusicSettings = { genre: string; direction: string; theme: string };
+export type MusicSettings = {
+  genre: string; direction: string; theme: string;
+  genres?: string[]; customGenre?: string; customDirection?: string;
+  mood?: string; customMood?: string; requests?: string;
+};
 export type MusicDraft = {
   titles: string[];
   evidenceNote: string;
   evidence: { time: string; text: string }[];
 } & Record<keyof typeof musicFields, string>;
-export type SavedMusic = { revision: string; settings: MusicSettings; draft: MusicDraft };
+export type SavedMusic = { id?: string; revision: string; settings: MusicSettings; draft: MusicDraft };
+
+export const musicId = (music: SavedMusic) => music.id ?? music.revision;
+
+export function musicPromptSettings(settings: MusicSettings) {
+  const genres = [...new Set([...(settings.genres ?? []), settings.genre, settings.customGenre ?? ""].map(value => value.trim()).filter(Boolean))];
+  const combined = (...values: (string | undefined)[]) => values.map(value => value?.trim()).filter(Boolean).join("／") || "AIにお任せ";
+  return {
+    genres: genres.length ? genres : ["AIにお任せ"],
+    direction: combined(settings.direction, settings.customDirection),
+    mood: combined(settings.mood, settings.customMood),
+    theme: combined(settings.theme),
+    requests: combined(settings.requests),
+  };
+}
 
 const transcriptBudget = 24_000;
 

@@ -3,7 +3,7 @@
 // 保存はすべて端末内で完結し、外部には送信されない。
 
 import type { EpisodeMeta, TranscriptSegment, UploadedAudio } from "./gemini";
-import type { SavedMusic } from "../modules/music/music";
+import { musicId, type SavedMusic } from "../modules/music/music";
 import type { AudioReport } from "./audio/report";
 
 const DB_NAME = "podcast-br";
@@ -46,6 +46,7 @@ export interface EpisodeRecord {
   /** 全文書き起こし。作った回だけ入る。 */
   transcript?: TranscriptSegment[];
   music?: SavedMusic;
+  musicVersions?: SavedMusic[];
   /** アップロード済み音声の参照。48時間以内なら文章だけ作り直せる。 */
   uploaded?: UploadedAudio;
   /** 端末側で検出した話の切り替わり候補(秒)。作り直しでも使う。 */
@@ -137,29 +138,38 @@ async function writeStores(names: string | string[], write: (transaction: IDBTra
   });
 }
 
+export const episodeMusicVersions = (episode?: EpisodeRecord) =>
+  episode?.musicVersions ?? (episode?.music ? [episode.music] : []);
+
 export async function saveEpisodeMusic(id: string, music: SavedMusic, expected: {
   musicRevision?: string; sourceRevision?: string; transcriptRevision?: string;
-}) {
+}): Promise<SavedMusic[]> {
   let conflict = "";
+  let versions: SavedMusic[] = [];
   try {
     await writeStores(STORE, transaction => {
       const store = transaction.objectStore(STORE);
       const request = store.get(id);
       request.onsuccess = () => {
         const episode = request.result as EpisodeRecord | undefined;
-        if (!episode || episode.music?.revision !== expected.musicRevision ||
+        versions = episodeMusicVersions(episode);
+        const index = versions.findIndex(item => musicId(item) === musicId(music));
+        if (!episode || versions[index]?.revision !== expected.musicRevision ||
+            (expected.musicRevision === undefined && index >= 0) ||
             episode.sourceRevision !== expected.sourceRevision || episode.transcriptRevision !== expected.transcriptRevision) {
           conflict = "履歴または文字起こしが別の画面で変更されました。編集中の内容をコピーしてから開き直してください。";
           transaction.abort();
           return;
         }
-        store.put({ ...episode, music, updatedAt: Date.now() });
+        versions = index < 0 ? [...versions, music] : versions.map((item, i) => i === index ? music : item);
+        store.put({ ...episode, musicVersions: versions, updatedAt: Date.now() });
       };
     });
   } catch (error) {
     if (conflict) throw new Error(conflict);
     throw error;
   }
+  return versions;
 }
 
 export function writeProductionSource(id: string, file: File, activeKey: string, active: unknown) {
