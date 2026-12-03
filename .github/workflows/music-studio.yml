@@ -1,0 +1,32 @@
+name: MUSIC STUDIO checks
+
+on:
+  push:
+    branches: [development/p24-music-studio]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: python -m pip install mutagen
+      - run: npm ci
+      - run: npm test
+      - run: npm run build && node scripts/check-public-build.mjs
+      - name: Verify MUSIC STUDIO with synthetic text and a mocked Gemini
+        env:
+          E2E_CHROMIUM: /usr/bin/google-chrome
+          MUSIC_ORIGIN: http://127.0.0.1:4396
+        run: |
+          npm run dev -- --host 127.0.0.1 --port 4396 --strictPort &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true' EXIT
+          curl --retry 10 --retry-connrefused -fsS "$MUSIC_ORIGIN/" >/dev/null
+          node e2e/music-studio.js

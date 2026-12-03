@@ -23,6 +23,7 @@ import {
 import type { PromptConfig } from "../lib/prompt";
 
 interface Props {
+  active?: boolean;
   onChooseTitle: (id: string, title: string) => void;
   onEditMeta: (id: string, patch: Partial<EpisodeRecord["meta"]>) => void;
   /** 過去回の出演者をあとから足す・直す。 */
@@ -55,6 +56,7 @@ const fmtTime = (sec: number) =>
   `${Math.floor(sec / 60)}:${String(Math.floor(sec % 60)).padStart(2, "0")}`;
 
 export default function HistoryPanel({
+  active = true,
   onChooseTitle,
   onEditMeta,
   onCastEdit,
@@ -392,6 +394,7 @@ export default function HistoryPanel({
             {isOpen && (
               <ResultView
                 meta={meta}
+                musicActive={active}
                 chosenTitle={r.chosenTitle}
                 onChooseTitle={(title) => {
                   onChooseTitle(r.id, title);
