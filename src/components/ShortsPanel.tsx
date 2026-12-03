@@ -1,3 +1,4 @@
+import MusicStudio from "../modules/music/MusicStudio";
 import { shortHeight, type ShortResolution } from "../lib/video/profiles";
 import Selection, { useFeature } from "../modules/video/Selection";
 import { getFeature } from "../modules/video/store";
@@ -40,6 +41,7 @@ const loadClipLib = () => import("../lib/video/clip");
 
 interface Props {
   production?: ProductionSession;
+  active?: boolean;
   openFeature?: () => void;
   onProductionFile?: (file: File) => { session: ProductionSession; saved: Promise<void> };
   settings: Settings;
@@ -95,7 +97,7 @@ const fmt = (sec: number) =>
  * 音声だけを Gemini に聴かせて面白い区間を選ばせ、映像はその区間を
  * 端末内で切り出す。動画そのものはどこにも送らない。
  */
-export default function ShortsPanel({ settings, previousTitles, onModelChanged, existing, production, onProductionFile, openFeature }: Props) {
+export default function ShortsPanel({ settings, previousTitles, onModelChanged, existing, production, onProductionFile, openFeature, active = true }: Props) {
   const [phase, setPhase] = useState<Phase>(existing ? "ready" : "idle");
   const [status, setStatus] = useState("");
   const [progress, setProgress] = useState(0);
@@ -1362,6 +1364,9 @@ export default function ShortsPanel({ settings, previousTitles, onModelChanged, 
           {spotify && <><p className="result-body">{spotify.description}</p><CopyButton text={spotify.description} label="概要欄をコピー" /></>}
         </section>
       )}
+
+      {!existing && active && (clips.length > 0 || spotify) &&
+        <MusicStudio key={newEpisodeId.current} episodeId={newEpisodeId.current} apiKey={settings.apiKey} model={settings.model} />}
 
       {!existing && (clips.length > 0 || analysisRef.current) && !busy && (
         <div className="card">

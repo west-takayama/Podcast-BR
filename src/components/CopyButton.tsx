@@ -2,8 +2,10 @@ import { useState } from "react";
 
 export default function CopyButton({ text, label = "コピー" }: { text: string; label?: string }) {
   const [copied, setCopied] = useState(false);
+  const [failed, setFailed] = useState(false);
 
   const copy = async () => {
+    setFailed(false);
     try {
       await navigator.clipboard.writeText(text);
     } catch {
@@ -14,16 +16,18 @@ export default function CopyButton({ text, label = "コピー" }: { text: string
       ta.style.opacity = "0";
       document.body.appendChild(ta);
       ta.select();
-      document.execCommand("copy");
-      document.body.removeChild(ta);
+      try {
+        if (!document.execCommand("copy")) { setFailed(true); return; }
+      } catch { setFailed(true); return; }
+      finally { ta.remove(); }
     }
     setCopied(true);
     setTimeout(() => setCopied(false), 1500);
   };
 
   return (
-    <button className={`copy-btn${copied ? " copied" : ""}`} onClick={copy}>
-      {copied ? "✓ コピー済み" : label}
+    <button type="button" className={`copy-btn${copied ? " copied" : ""}`} onClick={copy}>
+      {copied ? "✓ コピー済み" : failed ? "コピーできませんでした" : label}
     </button>
   );
 }

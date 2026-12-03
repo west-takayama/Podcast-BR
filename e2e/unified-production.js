@@ -72,6 +72,10 @@ const candidates = {
         await page.getByRole("heading", { name: /ショートの候補/ }).waitFor();
         await page.getByText("文章を準備中です。ショートの編集を進められます。").waitFor();
         assert.equal(await page.getByText("ショートの背景画像（任意）").count(), source === video ? 0 : 1, "the video track should be detected");
+        const music = page.locator(".music-studio");
+        await music.getByText("MUSIC STUDIO", { exact: true }).click();
+        assert.ok(await music.getByRole("button", { name: "楽曲案を生成", exact: true }).isDisabled());
+        await music.getByText("MUSIC STUDIO", { exact: true }).click();
         assert.equal(uploads.length, 1);
         assert(uploads[0].mime === "audio/mpeg" && (uploads[0].bytes.subarray(0, 80).includes(Buffer.from("ID3")) || uploads[0].bytes[0] === 0xff), "only lightweight MP3 goes to Gemini");
         await page.getByRole("button", { name: "設定", exact: true }).click();
@@ -118,6 +122,10 @@ const candidates = {
         await namesAtStart.getByText("たそ", { exact: true }).waitFor();
         assert.equal(requestCount(), beforeLink);
         await selectEpisode(page);
+        const quality = page.getByLabel("次の書き出しの画質");
+        assert.equal(await quality.inputValue(), "sns", "production defaults to the RETRO SNS profile");
+        // Exercise the original subtitle test at its native pixel resolution.
+        await quality.selectOption("1080");
         await page.getByRole("button", { name: /推奨ショート動画をまとめて生成/ }).click();
         await page.getByRole("heading", { name: /書き出した動画\(2本\)/ }).waitFor({ timeout: 90000 });
         const videos = page.locator("video.card-preview");
@@ -200,7 +208,7 @@ const candidates = {
         await ctx.close();
       }
     }
-    console.log("OK: unified audio/video picker, shared analysis, concurrent editing, captions, bulk speaker names, swap/color, per-clip linking, 9:16 outputs, history");
+    console.log("OK: unified audio/video picker, shared analysis, concurrent editing, captions, bulk speaker names, swap/color, per-clip linking, 9:16 outputs, history and MUSIC STUDIO");
   } finally {
     await browser.close();
     rmSync(temp, { recursive: true, force: true });

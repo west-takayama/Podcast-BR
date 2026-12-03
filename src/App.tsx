@@ -934,6 +934,7 @@ export default function App() {
 
       {(tab === "create" || studioVisited) && <div hidden={tab !== "create"}>
         <ShortsPanel
+          active={tab === "create"}
           production={production}
           openFeature={() => setTab("feature")}
           onProductionFile={file => changeProductionSource(file, "original")}
@@ -957,6 +958,7 @@ export default function App() {
       {(tab === "history" || (tab === "settings" && settingsReturnTab === "history")) && (
         <div hidden={tab !== "history"}>
         <HistoryPanel
+          active={tab === "history"}
           onChooseTitle={(id, title) => {
             updateEpisode(id, { chosenTitle: title });
           }}
@@ -1152,6 +1154,7 @@ export default function App() {
             <>
               <ResultView
                 meta={meta}
+                musicActive={tab === "legacy"}
                 onDisplayed={onResultDisplayed}
                 chosenTitle={chosenTitle}
                 onChooseTitle={(title) => {

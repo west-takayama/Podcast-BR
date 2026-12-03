@@ -1,3 +1,4 @@
+import MusicStudio from "../modules/music/MusicStudio";
 import CopyButton from "./CopyButton";
 import EpisodePhoto from "./EpisodePhoto";
 import ClipStudio from "./ClipStudio";
@@ -14,6 +15,7 @@ import type { PromptConfig } from "../lib/prompt";
 
 interface Props {
   meta: EpisodeMeta;
+  musicActive?: boolean;
   onDisplayed?: () => void;
   chosenTitle: string;
   onChooseTitle: (title: string) => void;
@@ -450,6 +452,7 @@ function AudioSpec({ report }: { report: AudioReport }) {
 export default function ResultView({
   meta,
   onDisplayed,
+  musicActive = true,
   chosenTitle,
   onChooseTitle,
   audioUrl,
@@ -633,6 +636,8 @@ export default function ResultView({
         busy={!!busyText}
         onMake={onMakeTranscript}
       />
+
+      {musicActive && <MusicStudio key={shortsEpisodeId} episodeId={shortsEpisodeId} apiKey={apiKey} model={model} />}
 
       <EpisodePhoto
         onChange={(b, restored) => {

@@ -736,3 +736,13 @@ button.primary.shorts-all-generate:active { background: #e7bc00; }
 .analytics-series dd { margin: 3px 0 0; }
 .analytics-suggestion { white-space: pre-wrap; overflow-wrap: anywhere; }
 .analytics-status:not(:empty) { position: sticky; bottom: 8px; background: #332d19; padding: 0 12px; border: 1px solid var(--accent); border-radius: 10px; }
+
+.music-studio .row-buttons { flex-wrap: wrap; align-items: center; }
+.music-studio .row-buttons button { flex: 0 1 auto; min-height: 44px; }
+.music-studio .row-buttons a { display: inline-flex; min-height: 44px; align-items: center; }
+.music-field { border-top: 1px solid var(--border, #555); margin-top: 1rem; padding-top: .4rem; min-width: 0; }
+.music-field .result-body { overflow-wrap: anywhere; }
+.music-field textarea { width: 100%; font-size: 1rem; }
+.music-studio .music-options { display: flex; flex-wrap: wrap; gap: .25rem .85rem; }
+.music-studio .music-options label { min-height: 44px; margin: 0; }
+.music-studio input:not([type=checkbox]), .music-studio select, .music-studio textarea { font-size: 1rem; }
