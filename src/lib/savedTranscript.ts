@@ -42,11 +42,15 @@ export function parseSavedTranscript(body: string, guid: string, durationSec: nu
 
 interface TranscriptFile { id: string; name: string; mimeType: string; size?: string }
 
+export class SavedTranscriptAccessError extends Error {}
+
 async function driveRead(path: string, token: string, signal: AbortSignal) {
   const response = await fetch(driveFiles + path, { headers: { Authorization: `Bearer ${token}` }, signal });
   if (!response.ok) {
+    if (response.status === 403 || response.status === 404) {
+      throw new SavedTranscriptAccessError("Driveで文字起こしファイルを選び、アクセスを許可してください。");
+    }
     throw new Error(response.status === 401 ? "Google Driveに再接続してください。"
-      : response.status === 403 || response.status === 404 ? "Driveで文字起こしファイルを選び、アクセスを許可してください。"
       : "保存済み文字起こしの取得に失敗しました。");
   }
   return response;
@@ -69,7 +73,7 @@ export async function findSavedTranscript(guid: string, token: string, signal: A
     const { files, nextPageToken }: { files: TranscriptFile[]; nextPageToken?: string } =
       await (await driveRead(`?${query}`, token, signal)).json();
     if (!files.length && !nextPageToken) return;
-    if (files.length !== 1 || nextPageToken) throw new Error("同じGUIDの候補が複数あります。対象ファイルを選択してください。");
+    if (files.length !== 1 || nextPageToken) throw new SavedTranscriptAccessError("同じGUIDの候補が複数あります。対象ファイルを選択してください。");
     file = files[0];
   }
   const size = Number(file.size);
