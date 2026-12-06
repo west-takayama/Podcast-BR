@@ -1,4 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
+import SavedTranscriptImport from "../../components/SavedTranscriptImport";
 import CopyButton from "../../components/CopyButton";
 import { generateMusicDraft } from "../../lib/gemini";
 import { episodeMusicVersions, getEpisode, saveEpisodeMusic, subscribeEpisodeRevisions, type EpisodeRecord } from "../../lib/history";
@@ -185,6 +186,7 @@ export default function MusicStudio({ episodeId, apiKey, model }: { episodeId?: 
         placeholder="例：96 BPM、ピアノとブラシドラム、囁くような歌唱、短い間奏"
         onChange={e => setSettings({ ...settings, requests: e.target.value })} /></label>
     </fieldset>
+    {episode && !episode.transcript?.length && <SavedTranscriptImport episode={episode} />}
     {reason && <p className="muted">{reason}</p>}
     {selected.segments.length > 0 && <p className="muted">生成時は、保存済みの発言テキスト{selected.segments.length}/{selected.total}件をGeminiに送ります。第三者の個人情報や公開できない内容を確認してください。</p>}
     <div className="row-buttons">
