@@ -60,21 +60,64 @@ export function musicTranscript(segments: readonly TranscriptSegment[], duration
   return { segments: selected, total: valid.length };
 }
 
+const fields = Object.keys(musicFields) as (keyof typeof musicFields)[];
+const titleLimit = 180;
+const fieldLimit = 5000;
+
+export function musicResponseSchema(sentCount: number) {
+  return {
+    type: "object",
+    properties: {
+      titles: { type: "array", minItems: 3, maxItems: 3, items: { type: "string" } },
+      ...Object.fromEntries(fields.map(key => [key, { type: "string" }])),
+      evidenceIds: { type: "array", minItems: 1, maxItems: Math.min(4, sentCount),
+        items: { type: "integer", minimum: 1, maximum: sentCount } },
+    },
+    required: ["titles", ...fields, "evidenceIds"],
+    additionalProperties: false,
+  };
+}
+
+export function decodeMusicResponse(text: string, finishReason: string): unknown {
+  if (finishReason === "MAX_TOKENS") throw new Error("楽曲案の出力が上限で中断されました（MUSIC_TRUNCATED）。");
+  if (finishReason === "SAFETY" || finishReason === "PROHIBITED_CONTENT") throw new Error("Geminiの安全フィルタが楽曲案の出力を中断しました（MUSIC_SAFETY）。");
+  if (finishReason && finishReason !== "STOP") throw new Error("Geminiが楽曲案の出力を中断しました（MUSIC_INTERRUPTED）。");
+  const trimmed = text.trim();
+  if (!trimmed) throw new Error("Geminiから楽曲案の本文が返りませんでした（MUSIC_EMPTY）。");
+  const fenced = /^```(?:json)?\s*([\s\S]*?)```$/i.exec(trimmed);
+  try { return JSON.parse(fenced?.[1] ?? trimmed); }
+  catch { throw new Error("楽曲案のJSONを読み取れませんでした（MUSIC_JSON）。"); }
+}
+
 export function parseMusicDraft(raw: unknown, segments: readonly TranscriptSegment[]): MusicDraft {
-  const value = raw as Record<string, unknown> | null;
-  const invalid = () => new Error("楽曲案の項目または会話の参照番号を確認できません。もう一度生成してください。");
-  const text = (input: unknown, max: number) => {
-    if (typeof input !== "string" || !input.trim() || input.length > max) throw invalid();
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error("楽曲案がJSONオブジェクトではありません（MUSIC_JSON_OBJECT）。");
+  }
+  const value = raw as Record<string, unknown>;
+  const text = (input: unknown, max: number, label: string) => {
+    if (typeof input !== "string" || !input.trim()) throw new Error(`${label}が空欄か文字列ではありません（MUSIC_FIELD）。`);
+    if (input.trim().length > max) throw new Error(`${label}が文字数上限を超えました（MUSIC_FIELD_LENGTH）。`);
     return input.trim();
   };
-  if (!value || !Array.isArray(value.titles) || value.titles.length !== 3 ||
-      !Array.isArray(value.evidenceIds) || value.evidenceIds.length < 1 || value.evidenceIds.length > 4) throw invalid();
-  const titles = value.titles.map(title => text(title, 180));
-  if (new Set(titles).size !== 3) throw invalid();
+  if (!Array.isArray(value.titles) || value.titles.length !== 3) {
+    throw new Error("楽曲タイトルが3案ありません（MUSIC_TITLE_COUNT）。");
+  }
+  const titles = value.titles.map(title => text(title, titleLimit, "楽曲タイトル"));
+  if (new Set(titles).size !== 3) throw new Error("楽曲タイトルが重複しています（MUSIC_TITLE_DUPLICATE）。");
   const copy = {} as Record<keyof typeof musicFields, string>;
-  for (const key of Object.keys(musicFields) as (keyof typeof musicFields)[]) copy[key] = text(value[key], 5000);
-  const evidence = [...new Set(value.evidenceIds)].map(id => {
-    if (!Number.isInteger(id) || id < 1 || id > segments.length) throw invalid();
+  for (const key of fields) copy[key] = text(value[key], fieldLimit, musicFields[key]);
+
+  if (!Array.isArray(value.evidenceIds) || !value.evidenceIds.length || value.evidenceIds.length > 4) {
+    throw new Error("会話の参照番号が1〜4件必要です（MUSIC_REFERENCE_COUNT）。");
+  }
+  const ids = value.evidenceIds.map((id: unknown) => {
+    const normalized = typeof id === "string" && /^[0-9]+$/.test(id.trim()) ? Number(id) : id;
+    if (typeof normalized !== "number" || !Number.isSafeInteger(normalized) || normalized < 1 || normalized > segments.length) {
+      throw new Error(`会話の参照番号が送信した範囲（1〜${segments.length}）と一致しません（MUSIC_REFERENCE_RANGE）。`);
+    }
+    return normalized;
+  });
+  const evidence = [...new Set(ids)].map(id => {
     const { time, text } = segments[id - 1];
     return { time, text };
   });
