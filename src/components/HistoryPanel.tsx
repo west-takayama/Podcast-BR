@@ -1,3 +1,4 @@
+import SavedTranscriptImport from "./SavedTranscriptImport";
 import { useEffect, useMemo, useState } from "react";
 import { hitToClip, searchEpisodes, type Hit } from "../lib/search";
 import {
@@ -164,12 +165,18 @@ export default function HistoryPanel({
     }
   };
 
+  const transcriptRegistration = <details className="card fold">
+    <summary>配信済み回を文字起こしから登録</summary>
+    <SavedTranscriptImport onRegistered={id => { setOpenId(id); void refresh(); }} />
+  </details>;
+
   // 履歴が空でも「控えを戻す」だけは出す。
   // 端末を替えた直後は必ず空で、**そのときこそ戻したい**
   if (records.length === 0) {
     return (
       <div className="card">
         <h2>履歴</h2>
+        {transcriptRegistration}
         <p className="muted">
           まだエピソードがありません。音声を処理すると自動で保存されます。
           <br />
@@ -210,6 +217,7 @@ export default function HistoryPanel({
     <>
       <div className="card">
         <h2>履歴({records.length}件)</h2>
+        {transcriptRegistration}
         <p className="muted">
           この端末にのみ保存されます。音声は直近5件まで保持し、それ以前は本文だけが残ります。
           {audioBytes > 0 && ` 現在 ${withAudio}件の音声で ${formatBytes(audioBytes)} を使用中。`}

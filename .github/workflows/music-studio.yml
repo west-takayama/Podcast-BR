@@ -2,7 +2,7 @@ name: MUSIC STUDIO checks
 
 on:
   push:
-    branches: [development/p24-music-studio]
+    branches: [development/p24-music-studio, development/p24-saved-transcript]
 
 permissions:
   contents: read
@@ -32,4 +32,5 @@ jobs:
           trap 'kill "$server" 2>/dev/null || true' EXIT
           curl --retry 10 --retry-connrefused -fsS "$MUSIC_ORIGIN/" >/dev/null
           node e2e/music-studio.js
+          node e2e/saved-transcript.js
           (cd e2e && node make-fixtures.js && node unified-production.js 4396)

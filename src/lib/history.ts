@@ -42,6 +42,7 @@ export interface EpisodeRecord {
   originalAudio?: boolean;
   sourceRevision?: string;
   transcriptRevision?: string;
+  publishedGuid?: string;
   audio?: Blob; // 古い履歴では削除されている場合がある
   /** 全文書き起こし。作った回だけ入る。 */
   transcript?: TranscriptSegment[];
@@ -226,11 +227,13 @@ export async function updateEpisode(
       const existing = request.result as EpisodeRecord | undefined;
       if (!existing) return;
       const changes = typeof patch === "function" ? patch(existing) : patch;
+      if (!Object.keys(changes).length) return;
       const updatedAt = "updatedAt" in changes ? changes.updatedAt : Date.now();
       const next = { ...existing, ...changes, id, updatedAt };
       if ("transcript" in changes) next.transcriptRevision = crypto.randomUUID();
       if ("audio" in changes && !preserveSource) {
         next.sourceRevision = crypto.randomUUID();
+        delete next.publishedGuid;
         if (!("transcript" in changes)) {
           delete next.transcript;
           delete next.transcriptRevision;
@@ -244,6 +247,41 @@ export async function updateEpisode(
     revisionListeners.forEach(listener => listener(id));
     getRevisionChannel()?.postMessage(id);
   }
+}
+
+export async function attachSavedTranscript(snapshot: EpisodeRecord, guid: string, transcript: TranscriptSegment[]) {
+  let attached = false;
+  await updateEpisode(snapshot.id, current => {
+    if (current.transcript?.length || current.sourceRevision !== snapshot.sourceRevision ||
+        current.transcriptRevision !== snapshot.transcriptRevision || current.durationSec !== snapshot.durationSec ||
+        (current.publishedGuid !== undefined && current.publishedGuid !== guid)) return {};
+    attached = true;
+    return { publishedGuid: guid, transcript };
+  });
+  if (!attached) throw new Error("制作履歴が更新されました。画面を開き直してください。");
+}
+
+export async function registerTranscriptEpisode(guid: string, title: string, durationSec: number, transcript: TranscriptSegment[]) {
+  const id = `published:${guid}`;
+  await writeStores(STORE, transaction => {
+    const store = transaction.objectStore(STORE);
+    const query = store.openCursor();
+    query.onsuccess = () => {
+      const cursor = query.result;
+      if (cursor) {
+        if ((cursor.value as EpisodeRecord).publishedGuid === guid) transaction.abort();
+        else cursor.continue();
+        return;
+      }
+      const record: EpisodeRecord = {
+        id, createdAt: Date.now(), fileName: title, durationSec, removedSec: 0, chosenTitle: title,
+        meta: { titles: [title], description: "", showNotes: "", chapters: [], hashtags: [], transcriptSummary: "", keywords: [] },
+        publishedGuid: guid, transcript, transcriptRevision: crypto.randomUUID(),
+      };
+      store.add(record);
+    };
+  });
+  return id;
 }
 
 export async function deleteEpisode(id: string): Promise<void> {
