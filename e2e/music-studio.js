@@ -13,6 +13,7 @@ const origin = process.env.MUSIC_ORIGIN || "http://127.0.0.1:4396";
     let lastPrompt = "";
     let receivedBytes = 0;
     let failApi = false;
+    let longForm;
     let release;
     let intercept;
     let sent;
@@ -23,19 +24,35 @@ const origin = process.env.MUSIC_ORIGIN || "http://127.0.0.1:4396";
       assert.equal(request.headers()["x-goog-api-key"], "mock-music-key");
       const payload = request.postDataJSON();
       assert.deepEqual(payload.contents[0].parts.map(x => Object.keys(x)), [["text"]]);
-      assert.match(payload.contents[0].parts[0].text, /種を分けた/);
+      if (longForm) {
+        const config = payload.generationConfig;
+        assert.equal(config.responseMimeType, "application/json");
+        assert.equal(config.responseJsonSchema.properties.evidenceIds.items.maximum, 311);
+        assert.equal(config.responseJsonSchema.properties.evidenceIds.items.minimum, 1);
+        assert.equal(config.responseJsonSchema.properties.titles.minItems, 3);
+        const rows = JSON.parse(payload.contents[0].parts[0].text.split("\n会話 ")[1]);
+        assert.deepEqual(rows.map(row => row.id), Array.from({ length: 311 }, (_, i) => i + 1));
+        assert.match(rows[310].text, /合成発言621/);
+      } else assert.match(payload.contents[0].parts[0].text, /種を分けた/);
       lastPrompt = payload.contents[0].parts[0].text;
       requests++;
       sentBytes = request.postDataBuffer().length;
       if (intercept) { sent(); await intercept; }
       if (failApi) return route.fulfill({ status: 503, json: { error: { message: "fixture" } } });
-      const body = JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify({
+      const result = {
         titles: ["種を分けよう", "町の庭", "芽が出る頃"], concept: "種から始まる小さな対話",
         stylePrompt: "Warm acoustic folk, intimate vocals",
         keywords: "種、庭、対話", theme: "分け合う", lyricsInstructions: "種を分け合う場面から書く",
         lyrics: requests === 3 ? "二つ目の楽曲案" : "小さな種を　きみに渡す", background: "庭の話から着想", rightsReview: "固有名詞を確認",
-        evidenceIds: [2], evidence: [{ time: "99:99", text: "偽の引用" }],
-      }) }] } }], usageMetadata: { promptTokenCount: 123, candidatesTokenCount: 78 } });
+        evidenceIds: longForm === "out-of-range" ? [312] : longForm ? ["001", "311", 311] : [2],
+        evidence: [{ time: "99:99", text: "偽の引用" }],
+      };
+      if (longForm === "missing-field") delete result.lyrics;
+      const answer = longForm === "bad-json" ? '{"titles":[' : JSON.stringify(result);
+      const body = JSON.stringify({ candidates: [{
+        content: { parts: [{ text: longForm ? "```json\n" + answer + "\n```" : answer }] },
+        finishReason: longForm === "truncated" ? "MAX_TOKENS" : "STOP",
+      }], usageMetadata: { promptTokenCount: 123, candidatesTokenCount: 78 } });
       receivedBytes = Buffer.byteLength(body);
       await route.fulfill({ contentType: "application/json", body }).catch(() => {});
     });
@@ -151,6 +168,35 @@ const origin = process.env.MUSIC_ORIGIN || "http://127.0.0.1:4396";
     await section.getByText("二つ目の楽曲案", { exact: true }).waitFor();
     assert.equal(requests, 4);
     assert.equal(await section.getByLabel(/保存済み楽曲案/).locator("option").count(), 2);
-    console.log(JSON.stringify({ result: "PASS", requests, generatedPayloadBytes: sentBytes, mockedResponseBytes: receivedBytes }));
+    const shortRequestBytes = sentBytes;
+    intercept = undefined;
+    await page.evaluate(async () => {
+      const { getEpisode, saveEpisode } = await import("/src/lib/history.ts");
+      const row = await getEpisode("00000000-0000-4000-8000-000000000001");
+      await saveEpisode({ ...row, id: "long-synthetic", chosenTitle: "622件の合成回",
+        durationSec: 2440, musicVersions: undefined,
+        transcript: Array.from({ length: 622 }, (_, i) => ({
+          time: String(i * 3), speaker: "", text: `合成発言${i + 1}。` + "長文試験用".repeat(4),
+        })),
+      });
+    });
+    await page.reload();
+    await open("622件の合成回");
+    await section.getByText(/保存済みの発言テキスト311\/622件/).waitFor();
+    for (const [mode, errorCode, count] of [["out-of-range", "MUSIC_REFERENCE_RANGE", 5], ["truncated", "MUSIC_TRUNCATED", 6],
+      ["bad-json", "MUSIC_JSON", 7], ["missing-field", "MUSIC_FIELD", 8]]) {
+      longForm = mode;
+      await generate.click();
+      await section.getByRole("alert").filter({ hasText: errorCode }).waitFor();
+      assert.equal(requests, count);
+      assert.equal(await section.getByLabel(/保存済み楽曲案/).count(), 0);
+    }
+    longForm = "valid";
+    await generate.click();
+    await section.getByText("制作履歴に保存しました。").waitFor();
+    assert.equal(requests, 9);
+    await section.getByText(/合成発言621/).first().waitFor();
+    assert.equal(await section.getByText("偽の引用", { exact: true }).count(), 0);
+    console.log(JSON.stringify({ result: "PASS", requests, shortRequestBytes, longRequestBytes: sentBytes, mockedResponseBytes: receivedBytes }));
   } finally { await browser.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });
