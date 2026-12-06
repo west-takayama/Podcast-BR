@@ -2,7 +2,7 @@ name: MUSIC STUDIO checks
 
 on:
   push:
-    branches: [development/p24-music-studio, development/p24-saved-transcript, development/p24-r4-music-validation]
+    branches: [development/p24-music-studio, development/p24-saved-transcript, development/p24-r4-music-validation, development/p24-r6-rss]
 
 permissions:
   contents: read

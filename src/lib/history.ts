@@ -249,16 +249,52 @@ export async function updateEpisode(
   }
 }
 
+export async function findPublishedEpisode(guid: string): Promise<EpisodeRecord | undefined> {
+  const db = await openDb();
+  try {
+    return await new Promise((resolve, reject) => {
+      const transaction = db.transaction(STORE, "readonly");
+      const query = transaction.objectStore(STORE).openCursor();
+      let match: EpisodeRecord | undefined;
+      query.onsuccess = () => {
+        const cursor = query.result;
+        if (!cursor) return;
+        const row = cursor.value as EpisodeRecord;
+        if (row.publishedGuid === guid || row.id === `published:${guid}`) match = row;
+        else cursor.continue();
+      };
+      transaction.oncomplete = () => resolve(match);
+      transaction.onabort = () => reject(transaction.error ?? new Error("制作履歴を開けません。"));
+    });
+  } finally { db.close(); }
+}
+
 export async function attachSavedTranscript(snapshot: EpisodeRecord, guid: string, transcript: TranscriptSegment[]) {
   let attached = false;
-  await updateEpisode(snapshot.id, current => {
-    if (current.transcript?.length || current.sourceRevision !== snapshot.sourceRevision ||
-        current.transcriptRevision !== snapshot.transcriptRevision || current.durationSec !== snapshot.durationSec ||
-        (current.publishedGuid !== undefined && current.publishedGuid !== guid)) return {};
-    attached = true;
-    return { publishedGuid: guid, transcript };
+  await writeStores(STORE, transaction => {
+    const store = transaction.objectStore(STORE);
+    const query = store.openCursor();
+    let current: EpisodeRecord | undefined;
+    query.onsuccess = () => {
+      const cursor = query.result;
+      if (cursor) {
+        const row = cursor.value as EpisodeRecord;
+        if (row.id === snapshot.id) current = row;
+        else if (row.publishedGuid === guid || row.id === `published:${guid}`) return;
+        cursor.continue();
+        return;
+      }
+      if (!current || current.transcript?.length || current.sourceRevision !== snapshot.sourceRevision ||
+          current.transcriptRevision !== snapshot.transcriptRevision || current.durationSec !== snapshot.durationSec ||
+          (current.publishedGuid !== undefined && current.publishedGuid !== guid)) return;
+      store.put({ ...current, publishedGuid: guid, transcript,
+        transcriptRevision: crypto.randomUUID(), updatedAt: Date.now() });
+      attached = true;
+    };
   });
-  if (!attached) throw new Error("制作履歴が更新されました。画面を開き直してください。");
+  if (!attached) throw new Error("制作履歴が更新されたか、この配信回は登録済みです。履歴を確認してください。");
+  revisionListeners.forEach(listener => listener(snapshot.id));
+  getRevisionChannel()?.postMessage(snapshot.id);
 }
 
 export async function registerTranscriptEpisode(guid: string, title: string, durationSec: number, transcript: TranscriptSegment[]) {
