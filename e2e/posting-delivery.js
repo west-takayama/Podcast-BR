@@ -60,7 +60,9 @@ const candidates = { clips: [
     const permitted = new Set([candidateFolder]);
     let reserve = 0;
     let failPostingText = true;
-    let losePostingManifest = true;
+    // Posting manifest attempts: first fails before commit (TXT already in Drive), then commits with its response lost.
+    const manifestFaults = ["before-commit", "lost-response"];
+    const downloads = [];
     await page.route("https://www.googleapis.com/**", async route => {
       const request = route.request();
       const url = new URL(request.url());
@@ -89,6 +91,10 @@ const candidates = { clips: [
       }
       if (url.pathname.startsWith("/drive/v3/files/")) {
         const id = url.pathname.split("/").at(-1);
+        if (url.searchParams.get("alt") === "media") {
+          downloads.push(id);
+          return files.has(id) ? route.fulfill({ status: 200, body: files.get(id).body, headers: { ...cors, "content-type": "text/plain" } }) : send(404, {});
+        }
         return send(files.has(id) ? 200 : 404, files.get(id)?.metadata ?? {});
       }
       if (url.pathname === "/upload/drive/v3/files" && method === "POST") {
@@ -106,9 +112,11 @@ const candidates = { clips: [
         const folder = metadata.parents[0];
         const body = request.postDataBuffer();
         if (folder === postingFolder && role === "text" && failPostingText) { failPostingText = false; return send(503, {}); }
+        const fault = folder === postingFolder && role === "manifest" ? manifestFaults.shift() : undefined;
+        if (fault === "before-commit") return send(503, {});
         files.set(metadata.id, { metadata, body });
         writes.push([folder, role, metadata.id]);
-        if (folder === postingFolder && role === "manifest" && losePostingManifest) { losePostingManifest = false; return send(503, {}); }
+        if (fault === "lost-response") return send(503, {});
         return send(200, { id: metadata.id });
       }
       return route.abort();
@@ -158,9 +166,12 @@ const candidates = { clips: [
     await page.getByRole("button", { name: "「04_ショート動画」へのアクセスを許可" }).click();
     await page.getByText("「04_ショート動画」へのアクセスを確認しました。").waitFor();
 
-    // 3. The TXT fails before commit, then the manifest commits but its response is lost.
+    // 3. The TXT fails before commit; then the manifest fails with the TXT already in Drive (its hash is read back
+    // from Drive); then the manifest commits but its response is lost.
     await deliver("短編一");
     await row("短編一").getByRole("alert").waitFor();
+    await deliver("短編一");
+    await row("短編一").getByRole("alert").filter({ hasText: /HTTP 503|通信/ }).waitFor();
     await deliver("短編一");
     await row("短編一").getByRole("alert").filter({ hasText: /HTTP 503|通信/ }).waitFor();
     await deliver("短編一");
@@ -201,6 +212,35 @@ const candidates = { clips: [
     assert(text.includes("権利確認（公開承認とは別項目）"));
     assert(text.includes("本編 第42回「合成回の本編」"));
     assert(!text.includes("#42"));
+    // R5: the JSON holds the SHA-256 of the TXT bytes in Drive, read back after the partial failure.
+    const sha = bytes => require("node:crypto").createHash("sha256").update(bytes).digest("hex");
+    assert.equal(manifest.delivery.text.sha256, sha(files.get(ids.text).body));
+    assert.equal(manifest.videoSha256, sha(files.get(ids.video).body));
+    assert(downloads.includes(ids.text), "the retry read the stored TXT to hash it");
+    assert.equal(meta("text").appProperties.deliveredAt, manifest.delivery.deliveredAt, "the retry keeps the TXT's delivery time");
+    assert(text.includes(manifest.delivery.deliveredAt));
+    // A04's check on the real outputs: postable as delivered; an edited TXT, a missing JSON or a wrong ID is not.
+    const folderFacts = [...files.values()].filter(f => f.metadata.parents[0] === postingFolder)
+      .map(f => ({ id: f.metadata.id, name: f.metadata.name, mimeType: f.metadata.mimeType, parentId: postingFolder }));
+    const hashes = Object.fromEntries([...files.values()].map(f => [f.metadata.id, sha(f.body)]));
+    const a04 = await page.evaluate(async ({ folderId, folder, manifest, manifestId, hashes, textId, videoId }) => {
+      const { reviewFolder } = await import("/src/lib/deliveryCheck.ts");
+      const run = (over = {}) => reviewFolder({ folderId, folder, manifests: { [manifestId]: manifest }, hashes, ...over });
+      const wrongId = { ...manifest, video: { ...manifest.video, driveFileId: "not-in-folder" } };
+      return {
+        delivered: run().chosen.map(s => s.manifestId),
+        editedText: run({ hashes: { ...hashes, [textId]: "0".repeat(64) } }).rejected.map(r => r.reasons.join()),
+        noJson: run({ folder: folder.filter(f => f.id !== manifestId), manifests: {} }),
+        wrongId: run({ manifests: { [manifestId]: wrongId } }).rejected.map(r => r.status),
+        videoId,
+      };
+    }, { folderId: postingFolder, folder: folderFacts, manifest, manifestId: ids.manifest, hashes, textId: ids.text, videoId: ids.video });
+    assert.deepEqual(a04.delivered, [ids.manifest]);
+    assert(a04.editedText[0].includes("TXTの実SHA-256"));
+    assert.equal(a04.noJson.chosen.length, 0);
+    assert.deepEqual(a04.noJson.inProgress.map(f => f.id).sort(), [ids.text, ids.video].sort());
+    assert.equal(a04.noJson.legacy.length, 0, "an incomplete delivery is never legacy material");
+    assert.deepEqual(a04.wrongId, ["incomplete"]);
 
     // 4. Same video, edited caption: a new version of the same cut is refused, nothing written.
     const box = page.locator(".clip-result").filter({ has: page.getByRole("heading", { name: "短編一" }) });

@@ -30,7 +30,8 @@ export type DeliveryRecord = {
   deliveredAt: string;
   decision: string;
   videoSha256: string;
-  text: { driveFileId: string; filename: string };
+  /** sha256: SHA-256 (hex) of the TXT bytes as stored in Drive (A05-SHORT-R5). Absent in R2–R4 deliveries. */
+  text: { driveFileId: string; filename: string; sha256?: string };
 };
 
 export type ShortManifest = {

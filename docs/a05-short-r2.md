@@ -42,6 +42,8 @@
 
 ### 完成済み納品セットの判定条件（A04はこれを満たすものだけを投稿対象にする）
 
+> R5で置き換えました。A04の照合は [A05-SHORT-R5](a05-short-r5.md) に従ってください（appPropertiesはA04の経路では読めないため、JSON・ファイルID・親フォルダ・名前・実SHA-256で照合します）。以下はR2時点の記録です。
+
 1. 04_ショート動画（ID `1DULFq2icNQ0WPKk9Vq0ju0inH0QhZeCq`）の直下にあるJSONで、`schemaVersion` が `2`、`status` が `approved_for_posting`、`delivery.kind` が `posting`、`delivery.folderId` が上記ID。
 2. JSONの `video.driveFileId` と `delivery.text.driveFileId` のファイルが同じフォルダにあり、ごみ箱に入っておらず、3ファイルの `appProperties.candidateId`・`versionId`・`videoSha256` が一致している。
 3. JSONのないMP4やTXTは、保存途中の可能性があるため投稿しない。STUDIOは完了前に失敗した分を同じIDで再送する。

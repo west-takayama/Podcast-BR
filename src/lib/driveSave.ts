@@ -290,6 +290,12 @@ export async function uploadDriveBlob(token: string, metadata: {
   }
 }
 
+async function downloadDriveFile(token: string, id: string, signal: AbortSignal) {
+  const res = await driveFetch(`${DRIVE}/files/${encodeURIComponent(id)}?alt=media&supportsAllDrives=true`, token, signal);
+  if (!res.ok) throw new DriveSaveError(res.status);
+  return res.blob();
+}
+
 export async function saveShortToDrive(options: {
   token: string; project: string; source: Blob; clip: DriveShort; signal: AbortSignal;
   onProgress: (stage: string, fraction: number) => void;
@@ -368,19 +374,28 @@ export async function saveShortToDrive(options: {
       }),
       videoSha256,
     };
+    // A retry keeps the delivery time the TXT already states, so the TXT and the JSON agree.
+    const deliveredAt = found.text?.appProperties?.deliveredAt ?? (options.now?.() ?? new Date()).toISOString();
     const manifest = posting ? postingDetails(candidate, {
       kind: "posting", folderId: folder, folderName: POSTING_FOLDER_NAME,
-      deliveredAt: (options.now?.() ?? new Date()).toISOString(), decision: DELIVERY_DECISION, videoSha256,
+      deliveredAt, decision: DELIVERY_DECISION, videoSha256,
       text: { driveFileId: textId, filename: `${filename}.txt` },
     }) : candidate;
     signal.throwIfAborted();
     // The manifest is written last: its presence marks a complete version.
     let textFile = found.text;
+    let textSha256: string;
     if (!textFile) {
       onProgress("投稿用TXTを保存中", 0.9);
-      textFile = await upload(token, textId, key, "text", `${filename}.txt`,
-        new Blob([shortPostText(manifest)], { type: "text/plain" }), signal, () => {}, folder, extra);
+      const text = new Blob([shortPostText(manifest)], { type: "text/plain" });
+      textSha256 = await blobDigest(text, signal);
+      textFile = await upload(token, textId, key, "text", `${filename}.txt`, text, signal, () => {}, folder,
+        posting ? { ...extra, deliveredAt } : extra);
+    } else {
+      // The hash in the JSON is of the TXT bytes in Drive, as A04 will read them.
+      textSha256 = posting ? await blobDigest(await downloadDriveFile(token, textFile.id, signal), signal) : "";
     }
+    if (posting) manifest.delivery!.text.sha256 = textSha256;
     let manifestFile = found.manifest;
     if (!manifestFile) {
       onProgress("投稿情報を保存中", 0.95);
