@@ -4,14 +4,15 @@ import { bytesToHex, utf8ToBytes } from "@noble/hashes/utils";
 import { DELIVERY_DECISION, deliveryDetails, POSTING_FOLDER_NAME, postingDetails, postingFitness, probeShortVideo, shortPostText,
   type ShortManifest } from "./shortDelivery";
 
-export const CANDIDATE_FOLDER_ID = "14tBUxITSF8mdAx5eAtBqZvGeKbSq-oqu";
-export const CANDIDATE_FOLDER_URL = `https://drive.google.com/drive/folders/${CANDIDATE_FOLDER_ID}`;
+const CANDIDATE_FOLDER_PRODUCTION = "14tBUxITSF8mdAx5eAtBqZvGeKbSq-oqu";
 /** 04_ショート動画: delivery here is the publication approval (A00-DEC-20261213-02). Matched by ID, never by name. */
 const POSTING_FOLDER_PRODUCTION = "1DULFq2icNQ0WPKk9Vq0ju0inH0QhZeCq";
-// A staging build may point delivery at an isolated test folder so real posting never receives test videos.
-// Release builds do not set this variable.
-const postingOverride = import.meta.env?.VITE_POSTING_FOLDER_ID as string | undefined;
-export const POSTING_FOLDER_ID = postingOverride && /^[\w-]{10,200}$/.test(postingOverride) ? postingOverride : POSTING_FOLDER_PRODUCTION;
+// A staging build names both folders, so its bundle holds no production folder ID and cannot write to
+// 01 or 04. vite.config.ts refuses a staging build that names only one, a malformed ID or a production ID.
+// Release builds set neither variable. Node scripts have no import.meta.env.
+export const CANDIDATE_FOLDER_ID: string = import.meta.env?.VITE_CANDIDATE_FOLDER_ID || CANDIDATE_FOLDER_PRODUCTION;
+export const CANDIDATE_FOLDER_URL = `https://drive.google.com/drive/folders/${CANDIDATE_FOLDER_ID}`;
+export const POSTING_FOLDER_ID: string = import.meta.env?.VITE_POSTING_FOLDER_ID || POSTING_FOLDER_PRODUCTION;
 export const POSTING_FOLDER_URL = `https://drive.google.com/drive/folders/${POSTING_FOLDER_ID}`;
 /** "candidate": 01_投稿候補, no approval. "posting": 04_ショート動画, approved and picked up for posting. */
 export type DriveTarget = "candidate" | "posting";

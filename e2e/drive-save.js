@@ -3,8 +3,12 @@ const assert = require("node:assert/strict");
 const { chromium } = require("playwright");
 
 const port = process.argv[2] || 4218;
-const folder = "14tBUxITSF8mdAx5eAtBqZvGeKbSq-oqu";
-const postingFolder = "1DULFq2icNQ0WPKk9Vq0ju0inH0QhZeCq";
+// A staging build (both VITE_*_FOLDER_ID set at build and here) must use only its test folders.
+const productionFolders = ["14tBUxITSF8mdAx5eAtBqZvGeKbSq-oqu", "1DULFq2icNQ0WPKk9Vq0ju0inH0QhZeCq"];
+const staging = !!process.env.VITE_CANDIDATE_FOLDER_ID;
+const folder = process.env.VITE_CANDIDATE_FOLDER_ID || productionFolders[0];
+const postingFolder = process.env.VITE_POSTING_FOLDER_ID || productionFolders[1];
+const productionLeaks = [];
 const oauthResponse = `
   window.google = window.google || {};
   window.google.accounts = { oauth2: { initTokenClient(config) {
@@ -93,6 +97,9 @@ const answer = data => ({ candidates: [{ content: { parts: [{ text: JSON.stringi
       };
       const send = (status, json, headers = {}) => route.fulfill({ status, json, headers: { ...cors, ...headers } });
       if (method === "OPTIONS") return route.fulfill({ status: 204, headers: cors });
+      if (staging && productionFolders.some(id => request.url().includes(id) || (request.postData() ?? "").includes(id))) {
+        productionLeaks.push(request.url());
+      }
       assert.equal(request.headers().authorization, "Bearer fixture-token");
       assert(!url.pathname.includes("/permissions"), "sharing state stays unchanged");
       if (url.pathname === `/drive/v3/files/${postingFolder}`) {
@@ -335,7 +342,8 @@ const answer = data => ({ candidates: [{ content: { parts: [{ text: JSON.stringi
     assert.equal(await page.getByLabel("Picker用ブラウザ制限キー").inputValue(), persisted.config.pickerKey);
     await page.getByRole("status").filter({ hasText: "Google Drive：未接続" }).waitFor();
     assert.deepEqual(errors, []);
-    console.log("OK: Drive batch/retry, versioned metadata, saved browser settings, memory-only token");
+    assert.deepEqual(productionLeaks, [], "a staging build never reaches 01 or 04");
+    console.log((staging ? "OK (staging folders only): " : "OK: ") + "Drive batch/retry, versioned metadata, saved browser settings, memory-only token");
   } finally {
     await browser.close();
   }
