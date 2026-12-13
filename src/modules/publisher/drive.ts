@@ -55,7 +55,10 @@ async function listFolder(token: string, signal: AbortSignal, folderId: string) 
   const pairs = new Map<string, FileInfo[]>();
   for (const file of files) {
     const key = JSON.stringify([file.appProperties?.candidateId, file.appProperties?.versionId]);
-    if (!file.appProperties?.studioRole) continue;
+    // A version is the video and manifest pair. The post TXT (studioRole "text")
+    // is a companion for people and is not part of the pair.
+    const role = file.appProperties?.studioRole;
+    if (role !== "video" && role !== "manifest") continue;
     const group = pairs.get(key) ?? [];
     group.push(file);
     pairs.set(key, group);

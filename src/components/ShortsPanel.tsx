@@ -777,7 +777,7 @@ export default function ShortsPanel({ settings, previousTitles, onModelChanged, 
       return { ...prev, [i]: {
         blob, url, filename: `short${i + 1}.${extension}`, title, post,
         description, parent, hashtags: clip.hashtags ?? [],
-        startMs: Math.round(startSec * 1000), endMs: Math.round(endSec * 1000),
+        startMs: Math.round(startSec * 1000), endMs: Math.round(endSec * 1000), captions: withCaptions,
       } };
     });
   };

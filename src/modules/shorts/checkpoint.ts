@@ -14,6 +14,8 @@ export type ShortVideo = {
   hashtags: string[];
   startMs: number;
   endMs: number;
+  /** Captions burned in at export. Absent on results cached before A05-SHORT-R1. */
+  captions?: boolean;
 };
 
 /** Subtitle cues are relative milliseconds on the original source's selected interval. */

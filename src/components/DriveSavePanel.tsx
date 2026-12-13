@@ -2,6 +2,14 @@ import { measureStage } from "../lib/timing";
 import { useEffect, useRef, useState } from "react";
 import { DriveSaveError, saveShortToDrive, verifyCandidateFolder, type DriveShort, type SavedShort } from "../lib/driveSave";
 import { useDriveConnection } from "./DriveConnection";
+import { getEpisode } from "../lib/history";
+
+/** The parent's public RSS GUID, when this device's history recorded one. Local read only. */
+async function rssGuidOf(clip: DriveShort) {
+  if (!clip.parent) return null;
+  try { return (await getEpisode(clip.parent.episodeId))?.publishedGuid ?? null; }
+  catch { return null; }
+}
 
 type CompletedShort = DriveShort & { url: string };
 type SaveRow =
@@ -50,8 +58,9 @@ export default function DriveSavePanel({ videos, source, encoding }: {
         setBatch({ number: index + 1, total: targets.length });
         const key = rowKey(clip);
         try {
+          const rssGuid = await rssGuidOf(clip);
           const receipt = await measureStage("drive-save", () => saveShortToDrive({
-            token: connection.token, project: config.project, source, clip, signal: controller.signal,
+            token: connection.token, project: config.project, source, clip: { ...clip, rssGuid }, signal: controller.signal,
             onProgress: (stage, fraction) => {
               if (mounted.current) setRows(prev => ({ ...prev, [key]: { state: "saving", stage, fraction } }));
             },

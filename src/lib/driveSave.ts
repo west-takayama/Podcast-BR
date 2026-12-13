@@ -1,6 +1,7 @@
 import { withParentTitle, type ShortParent } from "../modules/video/feature";
 import { sha256 } from "@noble/hashes/sha256";
 import { bytesToHex, utf8ToBytes } from "@noble/hashes/utils";
+import { deliveryDetails, probeShortVideo, shortPostText, type ShortManifest } from "./shortDelivery";
 
 export const CANDIDATE_FOLDER_ID = "14tBUxITSF8mdAx5eAtBqZvGeKbSq-oqu";
 export const CANDIDATE_FOLDER_URL = `https://drive.google.com/drive/folders/${CANDIDATE_FOLDER_ID}`;
@@ -17,6 +18,10 @@ export interface DriveShort {
   hashtags: string[];
   startMs: number;
   endMs: number;
+  /** Whether captions were burned in at export. Undefined when not recorded. */
+  captions?: boolean;
+  /** Public RSS GUID of the parent episode, when the history knows it. */
+  rssGuid?: string | null;
 }
 
 export interface SavedShort {
@@ -25,6 +30,7 @@ export interface SavedShort {
   latestVersionId: string;
   videoId: string;
   manifestId: string;
+  textId: string;
   reused: boolean;
 }
 
@@ -38,8 +44,9 @@ interface DriveFile {
   appProperties?: Record<string, string>;
   capabilities?: { canAddChildren?: boolean };
 }
-interface ReservedIds { video: string; manifest: string }
-type Role = keyof ReservedIds;
+// `text` was added in A05-SHORT-R1. Reservations written before it lack the key.
+interface ReservedIds { video: string; manifest: string; text?: string }
+type Role = "video" | "manifest" | "text";
 
 export async function blobDigest(blob: Blob, signal: AbortSignal) {
   signal.throwIfAborted();
@@ -123,8 +130,9 @@ async function reserveIds(key: string, proposed: ReservedIds): Promise<ReservedI
       const lookup = store.get(key);
       let ids: ReservedIds;
       lookup.onsuccess = () => {
-        ids = (lookup.result as ReservedIds | undefined) ?? proposed;
-        if (!lookup.result) store.put(ids, key);
+        const prior = lookup.result as ReservedIds | undefined;
+        ids = { ...proposed, ...prior };
+        if (!prior || (!prior.text && ids.text)) store.put(ids, key);
       };
       tx.oncomplete = () => resolve(ids);
       tx.onabort = () => reject(new Error("重複防止用の保存に失敗しました。"));
@@ -149,7 +157,7 @@ async function listSaved(token: string, id: string, signal: AbortSignal) {
     for (const f of files) {
       if (f.appProperties?.candidateId !== id) continue;
       const role = f.appProperties?.studioRole;
-      if (role !== "video" && role !== "manifest") continue;
+      if (role !== "video" && role !== "manifest" && role !== "text") continue;
       const version = f.appProperties?.versionId;
       // Legacy files have no verifiable content identity. Leave them in Drive.
       if (!version) continue;
@@ -191,12 +199,12 @@ async function readReservation(key: string): Promise<ReservedIds | undefined> {
   } finally { db.close(); }
 }
 
-async function newIds(token: string, signal: AbortSignal): Promise<ReservedIds> {
-  const res = await driveFetch(`${DRIVE}/files/generateIds?count=2&space=drive&type=files`, token, signal);
+async function newIds(token: string, signal: AbortSignal): Promise<Required<ReservedIds>> {
+  const res = await driveFetch(`${DRIVE}/files/generateIds?count=3&space=drive&type=files`, token, signal);
   if (!res.ok) throw new DriveSaveError(res.status);
   const { ids } = await res.json() as { ids?: string[] };
-  if (!ids?.[0] || !ids[1] || ids[0] === ids[1]) throw new Error("Driveの予約IDを取得できませんでした。");
-  return { video: ids[0], manifest: ids[1] };
+  if (!ids?.[0] || !ids[1] || !ids[2] || new Set(ids.slice(0, 3)).size !== 3) throw new Error("Driveの予約IDを取得できませんでした。");
+  return { video: ids[0], manifest: ids[1], text: ids[2] };
 }
 
 function putUpload(url: string, token: string, body: Blob, signal: AbortSignal, progress: (fraction: number) => void) {
@@ -276,21 +284,24 @@ export async function saveShortToDrive(options: {
     onProgress("保存済みか確認中", 0.03);
     const versions = await listSaved(token, candidateId, signal);
     const found = versions.get(versionId) ?? {};
-    if (found.video && found.manifest) {
+    if (found.video && found.manifest && found.text) {
       onProgress("保存済み", 1);
-      return { ...key, latestVersionId: latestVersion(versions, versionId), videoId: found.video.id, manifestId: found.manifest.id, reused: true };
+      return { ...key, latestVersionId: latestVersion(versions, versionId), videoId: found.video.id, manifestId: found.manifest.id,
+        textId: found.text.id, reused: true };
     }
     if (found.manifest && !found.video) throw new Error("投稿情報だけが残っています。Driveで元動画の状態を確認してください。");
     const reservationKey = JSON.stringify([project, CANDIDATE_FOLDER_ID, candidateId, versionId]);
     let ids = await readReservation(reservationKey);
-    if (!ids) {
+    if (!ids?.text) {
+      // Older reservations hold only video and manifest. Keep those and add a text ID.
       const proposed = await newIds(token, signal);
       ids = await reserveIds(reservationKey, {
-        video: found.video?.id ?? proposed.video, manifest: found.manifest?.id ?? proposed.manifest,
+        video: found.video?.id ?? proposed.video, manifest: found.manifest?.id ?? proposed.manifest, text: found.text?.id ?? proposed.text,
       });
     }
     const videoId = found.video?.id ?? ids.video;
     const manifestId = found.manifest?.id ?? ids.manifest;
+    const textId = found.text?.id ?? ids.text!;
     const title = clip.title.replace(/[\\/:*?"<>|\x00-\x1f]/g, "_").trim().slice(0, 50) || "short";
     const filename = `${candidateId.slice(0, 12)}-${versionId.slice(0, 12)}-${title}`;
     const ext = clip.blob.type === "video/mp4" ? "mp4" : "webm";
@@ -298,21 +309,39 @@ export async function saveShortToDrive(options: {
     if (!videoFile) {
       onProgress("動画を保存中", 0.05);
       videoFile = await upload(token, videoId, key, "video", `${filename}.${ext}`, clip.blob, signal,
-        progress => onProgress("動画を保存中", 0.05 + 0.85 * progress));
+        progress => onProgress("動画を保存中", 0.05 + 0.8 * progress));
     }
-    onProgress("投稿情報を保存中", 0.93);
-    const manifest = {
+    onProgress("動画の仕様を確認中", 0.86);
+    const videoName = videoFile.name ?? `${filename}.${ext}`;
+    const manifest: ShortManifest = {
       schemaVersion: 2, ...key, status: "pending_owner_approval",
       title: clip.title, description: clip.description, hashtags: clip.hashtags, ...(clip.parent ? { parent: clip.parent } : {}),
-      video: { driveFileId: videoId, filename: videoFile.name ?? `${filename}.${ext}`, mimeType: videoFile.mimeType ?? clip.blob.type },
+      video: { driveFileId: videoId, filename: videoName, mimeType: videoFile.mimeType ?? clip.blob.type },
       range: { startMs: clip.startMs, endMs: clip.endMs },
+      ...deliveryDetails({
+        files: { video: videoName, manifest: `${filename}.json`, text: `${filename}.txt` },
+        parent: clip.parent, rssGuid: clip.rssGuid, range: { startMs: clip.startMs, endMs: clip.endMs },
+        videoSpec: await probeShortVideo(clip.blob), captions: clip.captions,
+      }),
     };
-    const manifestFile = await upload(token, manifestId, key, "manifest", `${filename}.json`, new Blob(
-      [JSON.stringify(manifest, null, 2)], { type: "application/json" },
-    ), signal, () => {});
-    versions.set(versionId, { video: videoFile, manifest: manifestFile });
+    signal.throwIfAborted();
+    // The manifest is written last: its presence marks a complete version.
+    let textFile = found.text;
+    if (!textFile) {
+      onProgress("投稿用TXTを保存中", 0.9);
+      textFile = await upload(token, textId, key, "text", `${filename}.txt`,
+        new Blob([shortPostText(manifest)], { type: "text/plain" }), signal, () => {});
+    }
+    let manifestFile = found.manifest;
+    if (!manifestFile) {
+      onProgress("投稿情報を保存中", 0.95);
+      manifestFile = await upload(token, manifestId, key, "manifest", `${filename}.json`, new Blob(
+        [JSON.stringify(manifest, null, 2)], { type: "application/json" },
+      ), signal, () => {});
+    }
+    versions.set(versionId, { video: videoFile, manifest: manifestFile, text: textFile });
     onProgress("保存完了", 1);
-    return { ...key, latestVersionId: latestVersion(versions, versionId), videoId, manifestId, reused: false };
+    return { ...key, latestVersionId: latestVersion(versions, versionId), videoId, manifestId, textId, reused: false };
   };
   // IDB reserves the same IDs even without Web Locks (e.g. older iOS).
   return navigator.locks
