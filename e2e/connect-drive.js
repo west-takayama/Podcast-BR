@@ -224,6 +224,9 @@ const answer = value => ({ candidates: [{ content: { parts: [{ text: JSON.string
         if (options.shortRanges) {
           const manifest = JSON.parse(files.get(result.outputs[0].publisherManifestId).bytes);
           assert.deepEqual(manifest.range, options.shortRanges[0]);
+          const txt = files.get(result.outputs[0].publisherTextId);
+          assert.ok(txt && txt.meta.name === manifest.files.text, "v4 short has its post TXT");
+          assert.equal(manifest.status, "pending_owner_approval");
         }
         assert.equal(result.videoProfile, options.videoProfile === "high" ? "high" : "standard");
         for (const output of result.outputs) {
@@ -347,6 +350,22 @@ const answer = value => ({ candidates: [{ content: { parts: [{ text: JSON.string
     if (v3) {
       assert.equal(downloads, 2, "hash mismatch is downloaded again, but the accepted audio is reused after the ambiguous save");
       assert.ok(receipt.outputs[0].publisherManifestId);
+      // A05-SHORT-R2: the short carries a post TXT linked to the same version; CONNECT never approves.
+      const connectManifest = JSON.parse(files.get(receipt.outputs[0].publisherManifestId).bytes);
+      const connectText = files.get(receipt.outputs[0].publisherTextId);
+      assert.ok(connectText, "CONNECT saved the post TXT");
+      assert.equal(connectText.meta.mimeType, "text/plain");
+      assert.equal(connectText.meta.appProperties.studioRole, "text");
+      assert.equal(connectText.meta.appProperties.versionId, connectManifest.versionId);
+      assert.match(connectText.meta.name, /^connect-.+-text\.txt$/);
+      assert.equal(connectManifest.files.text, connectText.meta.name);
+      assert.equal(connectManifest.status, "pending_owner_approval");
+      assert.equal(connectManifest.delivery, undefined);
+      const body = new TextDecoder("utf-8", { fatal: true }).decode(connectText.bytes);
+      assert.ok(body.startsWith("【タイトル】\n" + connectManifest.title + "\n"));
+      assert.ok(body.includes("公開承認: 未承認（pending_owner_approval）"));
+      assert.equal(connectManifest.videoSpec.container, "video/mp4");
+      assert.equal(connectManifest.videoSpec.videoCodec, "avc");
       const candidates = await page.evaluate(async () => {
         const { listCandidates, verifiedVideo } = await import("/src/modules/publisher/drive.ts");
         const signal = new AbortController().signal;

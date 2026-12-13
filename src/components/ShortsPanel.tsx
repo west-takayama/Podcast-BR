@@ -2,7 +2,7 @@ import MusicStudio from "../modules/music/MusicStudio";
 import { shortHeight, type ShortResolution } from "../lib/video/profiles";
 import Selection, { useFeature } from "../modules/video/Selection";
 import { getFeature } from "../modules/video/store";
-import { qualityClips, withParentTitle, type ShortParent } from "../modules/video/feature";
+import { legacyParentEnding, parentEnding, qualityClips, withParentTitle, type ShortParent } from "../modules/video/feature";
 import { originalKey, readProductionCheckpoint, saveProductionCheckpoint, type ProductionSession } from "../core/productionSession";
 import { findClips, generateSpotifyCopy, type EpisodeAnalysis } from "../modules/editorial/analysis";
 import { captionRangeKey, sourceClipRange, type ShortVideo } from "../modules/shorts/checkpoint";
@@ -1331,8 +1331,8 @@ export default function ShortsPanel({ settings, previousTitles, onModelChanged, 
                 <label>投稿文（{video.title}）
                   <textarea value={video.description} disabled={busy} onChange={event => {
                     const description = event.target.value;
-                    const original = video.parent ? `本編 #${video.parent.number}「${video.parent.title}」` : "";
-                    const social = original && description.endsWith(original) ? description.slice(0, -original.length).trimEnd() : description;
+                    const original = video.parent ? [parentEnding(video.parent), legacyParentEnding(video.parent)].find(ending => description.endsWith(ending)) : undefined;
+                    const social = original ? description.slice(0, -original.length).trimEnd() : description;
                     setClips(previous => previous.map((clip, index) => index === video.index ? { ...clip, socialPost: social } : clip));
                     setResults(previous => {
                       const result = previous[video.index];

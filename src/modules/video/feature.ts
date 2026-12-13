@@ -69,7 +69,14 @@ export function canHandoffShort(parent: ShortParent, feature: Feature | undefine
   return { ...parent, youtubeId: feature.youtubeId, publishedAt: feature.publishedAt };
 }
 
+/** "第N回" keeps the episode number from being read as a hashtag on SNS (A00-DEC-20261213-03). */
+export const parentEnding = (parent: Pick<ShortParent, "number" | "title">) => `本編 第${parent.number}回「${parent.title}」`;
+/** The form used before A05-SHORT-R2. Kept only to recognise already saved drafts. */
+export const legacyParentEnding = (parent: Pick<ShortParent, "number" | "title">) => `本編 #${parent.number}「${parent.title}」`;
+
 export function withParentTitle(description: string, parent?: ShortParent) {
-  const ending = parent ? `本編 #${parent.number}「${parent.title}」` : "";
-  return ending && !description.includes(ending) ? [description.trim(), ending].filter(Boolean).join("\n\n") : description;
+  if (!parent) return description;
+  // Saved drafts that already carry the old form are left as written, not rewritten or doubled.
+  if (description.includes(parentEnding(parent)) || description.includes(legacyParentEnding(parent))) return description;
+  return [description.trim(), parentEnding(parent)].filter(Boolean).join("\n\n");
 }

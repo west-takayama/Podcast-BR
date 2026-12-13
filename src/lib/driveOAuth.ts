@@ -1,4 +1,4 @@
-import { CANDIDATE_FOLDER_ID } from "./driveSave";
+import { CANDIDATE_FOLDER_ID, POSTING_FOLDER_ID } from "./driveSave";
 
 export interface DriveConfig { clientId: string; project: string; pickerKey: string }
 const CONFIG_KEY = "studio-drive-public-config";
@@ -170,5 +170,12 @@ export function chooseDriveItem(config: DriveConfig, token: string, signal: Abor
 export async function chooseCandidateFolder(config: DriveConfig, token: string, signal: AbortSignal): Promise<void> {
   await chooseDriveItem(config, token, signal, {
     folder: true, title: "指定の「01_投稿候補」フォルダを選択してください。", allowedId: CANDIDATE_FOLDER_ID,
+  });
+}
+
+/** One-time drive.file grant for 04_ショート動画. Only the folder with the designated ID is accepted. */
+export async function choosePostingFolder(config: DriveConfig, token: string, signal: AbortSignal): Promise<void> {
+  await chooseDriveItem(config, token, signal, {
+    folder: true, title: "指定の「04_ショート動画」フォルダを選択してください。", allowedId: POSTING_FOLDER_ID,
   });
 }

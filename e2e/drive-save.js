@@ -4,6 +4,7 @@ const { chromium } = require("playwright");
 
 const port = process.argv[2] || 4218;
 const folder = "14tBUxITSF8mdAx5eAtBqZvGeKbSq-oqu";
+const postingFolder = "1DULFq2icNQ0WPKk9Vq0ju0inH0QhZeCq";
 const oauthResponse = `
   window.google = window.google || {};
   window.google.accounts = { oauth2: { initTokenClient(config) {
@@ -73,6 +74,8 @@ const answer = data => ({ candidates: [{ content: { parts: [{ text: JSON.stringi
     const uploadedManifests = [];
     const observedSpecs = [];
     let permitFolder = false;
+    let permitPosting = false;
+    const postingRequests = [];
     let reserve = 0;
     let failFirstManifest = true;
     let failFirstText = true;
@@ -92,6 +95,11 @@ const answer = data => ({ candidates: [{ content: { parts: [{ text: JSON.stringi
       if (method === "OPTIONS") return route.fulfill({ status: 204, headers: cors });
       assert.equal(request.headers().authorization, "Bearer fixture-token");
       assert(!url.pathname.includes("/permissions"), "sharing state stays unchanged");
+      if (url.pathname === `/drive/v3/files/${postingFolder}`) {
+        postingRequests.push(method);
+        return send(permitPosting ? 200 : 404, permitPosting
+          ? { id: postingFolder, mimeType: "application/vnd.google-apps.folder", capabilities: { canAddChildren: true } } : {});
+      }
       if (url.pathname === `/drive/v3/files/${folder}`) {
         return send(permitFolder ? 200 : 404, permitFolder
           ? { id: folder, mimeType: "application/vnd.google-apps.folder", capabilities: { canAddChildren: true } }
@@ -112,6 +120,7 @@ const answer = data => ({ candidates: [{ content: { parts: [{ text: JSON.stringi
       }
       if (url.pathname === "/upload/drive/v3/files" && method === "POST") {
         const metadata = request.postDataJSON();
+        if (metadata.parents?.includes(postingFolder)) postingRequests.push("upload");
         assert.deepEqual(metadata.parents, [folder]);
         assert(!metadata.permissions);
         assert.match(metadata.appProperties.versionId, /^[a-f0-9]{64}$/);
@@ -157,7 +166,7 @@ const answer = data => ({ candidates: [{ content: { parts: [{ text: JSON.stringi
           assert(files.has(manifest.video.driveFileId));
           const copy = uploadedManifests.length === 2 ? "投稿文を改訂" :
             manifest.title === "短編一" ? "投稿の本文一" : "投稿の本文二";
-          assert.equal(manifest.description, copy + "\n\n本編 #42「合成回の本編」");
+          assert.equal(manifest.description, copy + "\n\n本編 第42回「合成回の本編」");
           assert.equal(manifest.parent.title, "合成回の本編");
           assert.equal(manifest.parent.number, "42");
           assert.match(manifest.parent.episodeId, /^[0-9a-f-]{36}$/);
@@ -227,7 +236,7 @@ const answer = data => ({ candidates: [{ content: { parts: [{ text: JSON.stringi
     await page.getByText("Googleドライブへ保存", { exact: true }).click();
     await page.getByRole("status").filter({ hasText: "Google Drive：接続済み・保存先確認済み" }).waitFor();
     assert.equal(await page.getByLabel("OAuthクライアントID").count(), 0);
-    const save = page.getByRole("button", { name: "完成動画をまとめてGoogleドライブに保存" });
+    const save = page.getByRole("button", { name: "完成動画をまとめて候補として保存" });
     await save.click();
     await page.getByText(/完了 0本、失敗 2本/).waitFor();
     // Clip one: the TXT failed before commit. Clip two: the manifest committed but its response was lost.
@@ -261,7 +270,7 @@ const answer = data => ({ candidates: [{ content: { parts: [{ text: JSON.stringi
     assert.equal(files.size, 9, "revised metadata creates one new set and retains old files");
     assert.equal(texts.size, 3);
     const revisedText = [...texts.values()].at(-1);
-    assert(revisedText.includes("【本文】\n投稿文を改訂\n\n本編 #42「合成回の本編」\n"), "TXT follows the edited post");
+    assert(revisedText.includes("【本文】\n投稿文を改訂\n\n本編 第42回「合成回の本編」\n"), "TXT follows the edited post");
     console.log("observed export spec:", JSON.stringify(observedSpecs[0]));
     // uploadedManifests[1] is 短編一 (saved on retry); [2] is its revision.
     assert.equal(uploadedManifests[1].title, "短編一");
@@ -271,7 +280,37 @@ const answer = data => ({ candidates: [{ content: { parts: [{ text: JSON.stringi
     const latest = page.getByRole("link", { name: uploadedManifests[2].versionId.slice(0, 12) });
     assert(await latest.isVisible());
     assert.match(await latest.locator("..").innerText(), /保存時の最新版/);
+    const beforeDelivery = geminiRequests;
     assert.equal(await save.isDisabled(), true);
+
+    // Posting delivery: approval notice, cancel, ID-checked folder grant, and a WebM export is refused.
+    await page.getByText(/CEO決裁により公開承認となります/).first().waitFor();
+    const second = page.locator("details li").filter({ has: page.locator("strong", { hasText: "短編二" }) });
+    const deliver = second.getByRole("button", { name: "投稿用に納品" });
+    page.once("dialog", dialog => { assert.match(dialog.message(), /公開承認/); dialog.dismiss(); });
+    await deliver.click();
+    assert.deepEqual(postingRequests, [], "cancelled delivery sends nothing");
+    page.once("dialog", dialog => dialog.accept());
+    await deliver.click();
+    await page.getByText("「04_ショート動画」へのアクセスを許可してから納品してください。").waitFor();
+    const grant = page.getByRole("button", { name: "「04_ショート動画」へのアクセスを許可" });
+    await page.evaluate(() => { window.testFolder = "wrong-folder"; });
+    await grant.click();
+    await page.getByText("指定の「04_ショート動画」フォルダを選択してください。").waitFor();
+    assert(await grant.isVisible(), "a folder with another ID is not accepted");
+    permitPosting = true;
+    await page.evaluate(id => { window.testFolder = id; }, postingFolder);
+    await grant.click();
+    await page.getByText("「04_ショート動画」へのアクセスを確認しました。").waitFor();
+    page.once("dialog", dialog => dialog.accept());
+    await deliver.click();
+    const blocked = second.getByRole("alert");
+    await blocked.waitFor();
+    assert.match(await blocked.innerText(), /投稿用に納品できません。.*video\/webm.*MP4が必要/);
+    assert(!postingRequests.includes("upload"), "nothing is written to the posting folder");
+    assert.equal(await second.getByRole("button", { name: "候補として保存" }).count(), 0, "candidate save is unaffected");
+    assert.equal(geminiRequests, beforeDelivery, "delivery makes no Gemini request");
+
     const nav = page.locator("nav");
     await nav.getByRole("button", { name: "設定", exact: true }).click();
     await page.getByRole("button", { name: "Googleとの接続を解除" }).click();

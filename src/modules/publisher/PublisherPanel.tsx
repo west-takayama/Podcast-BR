@@ -228,7 +228,7 @@ export default function PublisherPanel() {
     {draft && <section className="card">
       <h3>{draft.candidate.title} · {labels[draft.state]}</h3>
       <p>動画の版 {draft.candidate.versionId.slice(0, 12)}</p>
-      {draft.candidate.parent && <p>本編 #{draft.candidate.parent.number}「{draft.candidate.parent.title}」 · 本編の公開確認後に引き渡せます。</p>}
+      {draft.candidate.parent && <p>本編 第{draft.candidate.parent.number}回「{draft.candidate.parent.title}」 · 本編の公開確認後に引き渡せます。</p>}
       <button type="button" disabled={busy || !drive.connection} onClick={() => void run(async signal => {
         const { blob } = await openVideo(draft.candidate, signal);
         signal.throwIfAborted();

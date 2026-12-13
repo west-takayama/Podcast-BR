@@ -4,10 +4,15 @@
 // printed as 未確認 instead of being guessed.
 
 export const APPROVAL_DECISION = "A00-DEC-20261213-02";
+/** Decision adding the explicit posting delivery, TXT for CONNECT and the 第N回 notation. */
+export const DELIVERY_DECISION = "A00-DEC-20261213-03";
 export const POSTING_FOLDER_NAME = "04_ショート動画";
 const UNKNOWN = "未確認";
+const codecName: Record<string, string> = { avc: "H.264", hevc: "H.265", vp8: "VP8", vp9: "VP9", av1: "AV1", aac: "AAC", opus: "Opus", mp3: "MP3" };
 
 export type VideoSpec = {
+  /** Container read from the file's own bytes, e.g. "video/mp4". Optional on R1 manifests. */
+  container?: string | null;
   durationMs: number | null;
   width: number | null;
   height: number | null;
@@ -18,9 +23,20 @@ export type VideoSpec = {
   audioChannels: number | null;
 };
 
+export type DeliveryRecord = {
+  kind: "posting";
+  folderId: string;
+  folderName: string;
+  deliveredAt: string;
+  decision: string;
+  videoSha256: string;
+  text: { driveFileId: string; filename: string };
+};
+
 export type ShortManifest = {
   schemaVersion: 2;
-  status: "pending_owner_approval";
+  /** Candidates stay pending. Only a posting delivery (A05-SHORT-R2) is approved_for_posting. */
+  status: "pending_owner_approval" | "approved_for_posting";
   candidateId: string;
   versionId: string;
   title: string;
@@ -36,8 +52,29 @@ export type ShortManifest = {
   aiUsage?: { studioGeneratedMedia: "none"; captionsBurnedIn: boolean | null; postTextOrigin: null };
   rights?: { musicAddedByStudio: "none"; sourceMaterialRights: null; thirdPartyRights: null };
   audience?: null;
-  approval?: { state: "pending_owner_approval"; decision: string; deliveredBy: string; requiredChecks: string[] };
+  approval?: { state: "pending_owner_approval" | "approved"; decision: string; deliveredBy: string; requiredChecks: string[] };
+  /** SHA-256 of the finished video bytes. A text-only revision keeps this value. */
+  videoSha256?: string;
+  /** Present only in the posting folder. Rights review is separate from approval and stays unconfirmed. */
+  delivery?: DeliveryRecord;
+  rightsReview?: { thirdPartyRights: null; aiDisclosure: null; audience: null };
 };
+
+/**
+ * Posting needs MP4 with H.264 video and AAC audio at 30 fps, judged from the file
+ * itself rather than its name or MIME label. Returns the reasons it does not fit.
+ */
+export function postingFitness(spec: VideoSpec | null | undefined) {
+  if (!spec) return ["動画の形式を読み取れませんでした。"];
+  const reasons: string[] = [];
+  if (spec.container !== "video/mp4") reasons.push(`コンテナが${spec.container ?? "不明"}です（MP4が必要）。`);
+  if (spec.videoCodec !== "avc") reasons.push(`映像が${codecName[spec.videoCodec ?? ""] ?? spec.videoCodec ?? "不明"}です（H.264が必要）。`);
+  if (spec.audioCodec !== "aac") reasons.push(`音声が${codecName[spec.audioCodec ?? ""] ?? spec.audioCodec ?? "不明"}です（AACが必要）。`);
+  if (spec.frameRate === null || Math.abs(spec.frameRate - 30) > 0.5) reasons.push(`フレームレートが${spec.frameRate ?? "不明"}fpsです（30fpsが必要）。`);
+  const size = `${spec.width}x${spec.height}`;
+  if (size !== "720x1280" && size !== "1080x1920") reasons.push(`解像度が${spec.width ?? "?"}×${spec.height ?? "?"}です（720×1280または1080×1920が必要）。`);
+  return reasons;
+}
 
 /** Milliseconds from the start of the original source, as HH:MM:SS.mmm. */
 export function sourceTimestamp(ms: number) {
@@ -52,12 +89,14 @@ export async function probeShortVideo(blob: Blob): Promise<VideoSpec | null> {
     const { Input, BlobSource, ALL_FORMATS } = await import("mediabunny");
     const input = new Input({ source: new BlobSource(blob), formats: ALL_FORMATS });
     try {
+      const format = await input.getFormat();
       const video = await input.getPrimaryVideoTrack();
       const audio = await input.getPrimaryAudioTrack();
       const seconds = await input.computeDuration();
       const stats = video ? await video.computePacketStats(120) : null;
       const rate = stats?.averagePacketRate;
       return {
+        container: format.mimeType || null,
         durationMs: Number.isFinite(seconds) && seconds > 0 ? Math.round(seconds * 1000) : null,
         width: video?.displayWidth || null,
         height: video?.displayHeight || null,
@@ -73,6 +112,22 @@ export async function probeShortVideo(blob: Blob): Promise<VideoSpec | null> {
   } catch {
     return null;
   }
+}
+
+/** Fields that turn a candidate manifest into the posting manifest. Rights stay unconfirmed. */
+export function postingDetails(manifest: ShortManifest, delivery: DeliveryRecord): ShortManifest {
+  return {
+    ...manifest,
+    status: "approved_for_posting",
+    approval: {
+      state: "approved",
+      decision: APPROVAL_DECISION,
+      deliveredBy: `指定投稿用Drive「${POSTING_FOLDER_NAME}」（${delivery.folderId}）への納品（${delivery.decision}）。`,
+      requiredChecks: manifest.approval?.requiredChecks ?? ["第三者の権利", "媒体別の重複", "AI申告", "視聴者区分"],
+    },
+    delivery,
+    rightsReview: { thirdPartyRights: null, aiDisclosure: null, audience: null },
+  };
 }
 
 export function deliveryDetails(options: {
@@ -108,7 +163,6 @@ export function deliveryDetails(options: {
   };
 }
 
-const codecName: Record<string, string> = { avc: "H.264", hevc: "H.265", vp8: "VP8", vp9: "VP9", av1: "AV1", aac: "AAC", opus: "Opus", mp3: "MP3" };
 const known = (value: unknown, format: (v: never) => string = v => String(v)) =>
   value === null || value === undefined || value === "" ? UNKNOWN : format(value as never);
 
@@ -146,7 +200,7 @@ export function shortPostText(manifest: ShortManifest) {
     `投稿情報JSON: ${known(manifest.files?.manifest)}`,
     `候補ID: ${manifest.candidateId}`,
     `版ID: ${manifest.versionId}`,
-    `元番組: ${parent ? `#${parent.number}「${parent.title}」` : UNKNOWN}`,
+    `元番組: ${parent ? `第${parent.number}回「${parent.title}」` : UNKNOWN}`,
     `配信GUID: ${known(source?.rssGuid)}`,
     `元音源の範囲: ${sourceTimestamp(manifest.range.startMs)}〜${sourceTimestamp(manifest.range.endMs)}`,
     `動画仕様: ${specLine(manifest.videoSpec)}`,
@@ -154,8 +208,11 @@ export function shortPostText(manifest: ShortManifest) {
       `投稿文がGemini生成案のままか人が編集したかは${UNKNOWN}。`,
     `使用楽曲・素材: STUDIOで追加した楽曲なし。元音源・背景素材に含まれる楽曲や第三者の権利は${UNKNOWN}。`,
     `視聴者区分: ${UNKNOWN}`,
-    `公開承認: 未承認（${manifest.status}）。指定投稿用Drive「${POSTING_FOLDER_NAME}」への納品をもって公開承認とする（${manifest.approval?.decision ?? APPROVAL_DECISION}）。` +
-      "第三者の権利・媒体別の重複・AI申告・視聴者区分は納品前に確認する。",
+    manifest.delivery
+      ? `公開承認: 承認済み（${manifest.status}）。指定投稿用Drive「${manifest.delivery.folderName}」へ ${manifest.delivery.deliveredAt} に納品（${manifest.approval?.decision ?? APPROVAL_DECISION}、${manifest.delivery.decision}）。`
+      : `公開承認: 未承認（${manifest.status}）。指定投稿用Drive「${POSTING_FOLDER_NAME}」への納品をもって公開承認とする（${manifest.approval?.decision ?? APPROVAL_DECISION}）。`,
+    `権利確認（公開承認とは別項目）: 第三者の権利・媒体別の重複・AI申告・視聴者区分は${UNKNOWN}。投稿前に確認する。`,
+    ...(manifest.videoSha256 ? [`動画SHA-256: ${manifest.videoSha256}`] : []),
     "",
   ];
   return lines.join("\n");

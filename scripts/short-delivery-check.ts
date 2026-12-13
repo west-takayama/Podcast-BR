@@ -4,7 +4,8 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { deliveryDetails, probeShortVideo, shortPostText, sourceTimestamp, type ShortManifest } from '../src/lib/shortDelivery';
+import { deliveryDetails, postingDetails, postingFitness, probeShortVideo, shortPostText, sourceTimestamp, type ShortManifest } from '../src/lib/shortDelivery';
+import { withParentTitle } from '../src/modules/video/feature';
 import { parseCandidate } from '../src/modules/publisher/drive';
 
 const id = (c: string) => c.repeat(64);
@@ -42,6 +43,7 @@ assert(copyPart.includes(`【タイトル】\n${base.title}\n`));
 assert(copyPart.includes(`【本文＋ハッシュタグ（そのまま貼り付け用）】\n${base.description}\n\n#BRIDGE_RADIO #卒業式\n`));
 for (const fact of ['候補ID', '版ID', '配信GUID', '生成AI', '視聴者区分', '公開承認', '使用楽曲']) assert(!copyPart.includes(fact + ':'), fact + ' stays out of the copy');
 assert(adminPart.includes('配信GUID: guid-123'));
+assert(adminPart.includes('元番組: 第42回「合成回の本編」'));
 assert(adminPart.includes('元音源の範囲: 00:01:02.500〜00:01:30.000'));
 assert(adminPart.includes('動画仕様: 27.5秒 / 1080×1920 / 30fps / 映像 H.264 / 音声 AAC 48kHz 2ch'));
 assert(adminPart.includes('字幕の焼き込み あり'));
@@ -82,6 +84,45 @@ try {
   assert.equal(candidates.length, 1);
   assert.equal(candidates[0].videoId, 'video-1');
 } finally { globalThis.fetch = realFetch; }
+// 第N回 notation (A00-DEC-20261213-03): new drafts use it; saved drafts with the old form are not rewritten or doubled.
+const parent = { episodeId: 'ep-1', title: '合成回の本編', number: '42' };
+assert.equal(withParentTitle('投稿文', parent), '投稿文\n\n本編 第42回「合成回の本編」');
+assert(!withParentTitle('投稿文', parent).includes('#42'), 'the episode number is not a hashtag');
+assert.equal(withParentTitle(withParentTitle('投稿文', parent), parent), '投稿文\n\n本編 第42回「合成回の本編」', 'idempotent');
+assert.equal(withParentTitle('旧原稿\n\n本編 #42「合成回の本編」', parent), '旧原稿\n\n本編 #42「合成回の本編」', 'old drafts stay as written');
+assert.equal(withParentTitle('投稿文'), '投稿文');
+
+// Posting fitness is judged from the file's own facts.
+const fit = { container: 'video/mp4', durationMs: 27_500, width: 720, height: 1280, frameRate: 30, videoCodec: 'avc', audioCodec: 'aac', audioSampleRate: 48_000, audioChannels: 1 };
+assert.deepEqual(postingFitness(fit), []);
+assert.deepEqual(postingFitness({ ...fit, width: 1080, height: 1920 }), [], 'high quality mode fits');
+assert.deepEqual(postingFitness({ ...fit, frameRate: 29.97 }), []);
+const webm = postingFitness({ ...fit, container: 'video/webm', videoCodec: 'vp9', audioCodec: 'opus' });
+assert.equal(webm.length, 3);
+assert(webm[0].includes('video/webm') && webm[1].includes('VP9') && webm[2].includes('Opus'));
+assert.equal(postingFitness({ ...fit, frameRate: 15, width: 360, height: 640 }).length, 2, 'the 360p check profile is not deliverable');
+assert.equal(postingFitness({ ...fit, container: undefined }).length, 1, 'an R1 spec without a container is not assumed to be MP4');
+assert.equal(postingFitness(null).length, 1);
+
+// Posting manifest: approval is recorded, rights stay a separate, unconfirmed item.
+const delivered = postingDetails({ ...manifest, videoSha256: id('c') }, {
+  kind: 'posting', folderId: '1DULFq2icNQ0WPKk9Vq0ju0inH0QhZeCq', folderName: '04_ショート動画', deliveredAt: '2026-12-13T11:00:00.000Z',
+  decision: 'A00-DEC-20261213-03', videoSha256: id('c'), text: { driveFileId: 'text-1', filename: 'aaaaaaaaaaaa-bbbbbbbbbbbb-見出し.txt' },
+});
+assert.equal(delivered.schemaVersion, 2);
+assert.equal(delivered.status, 'approved_for_posting');
+assert.equal(delivered.approval!.state, 'approved');
+assert.deepEqual(delivered.rightsReview, { thirdPartyRights: null, aiDisclosure: null, audience: null });
+assert.equal(delivered.audience, null);
+assert.equal(manifest.status, 'pending_owner_approval', 'the candidate manifest object is not mutated');
+const deliveredText = shortPostText(delivered);
+assert(deliveredText.includes('公開承認: 承認済み（approved_for_posting）'));
+assert(deliveredText.includes('2026-12-13T11:00:00.000Z'));
+assert(deliveredText.includes('権利確認（公開承認とは別項目）: 第三者の権利・媒体別の重複・AI申告・視聴者区分は未確認'));
+assert(deliveredText.includes(`動画SHA-256: ${id('c')}`));
+assert(shortPostText(manifest).includes('公開承認: 未承認（pending_owner_approval）'));
+assert.throws(() => parseCandidate(JSON.parse(JSON.stringify(delivered)), file, movie), 'the Publisher importer never treats a delivery as a candidate');
+
 console.log('short-delivery: TXT layout, unknowns, UTF-8 and schemaVersion 2 compatibility OK');
 
 // Probe a real H.264/AAC MP4 written by FFmpeg, as the exporter would produce.
@@ -97,6 +138,8 @@ if (!ffmpeg) {
       '-ac', '2', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest', '-movflags', '+faststart', path]);
     const probed = await probeShortVideo(new Blob([readFileSync(path)], { type: 'video/mp4' }));
     assert(probed);
+    assert.equal(probed.container, 'video/mp4');
+    assert.deepEqual(postingFitness(probed), [], 'a real H.264/AAC 30 fps MP4 at 1080x1920 is deliverable');
     assert.equal(probed.width, 1080);
     assert.equal(probed.height, 1920);
     assert.equal(probed.frameRate, 30);
