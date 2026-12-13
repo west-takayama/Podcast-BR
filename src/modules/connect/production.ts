@@ -11,6 +11,7 @@ import { readBudget } from "../budget/store";
 import { scale } from "../budget/pricing";
 import { isPaidGeminiConfigured } from "../../adapters/geminiObservability";
 import { blobDigest, candidateIdentity, versionIdentity, DriveSaveError } from "../../lib/driveSave";
+import { deliveryDetails, probeShortVideo, shortPostText, type ShortManifest } from "../../lib/shortDelivery";
 import { validateAudioOutput } from "../../core/productionAsset";
 import type { Instruction } from "./contract";
 import { connectDrive } from "./drive";
@@ -241,6 +242,8 @@ export async function runInstruction(input: Instruction, file: File | undefined,
                 const video = await renderClip({ recording: file, startSec, endSec, hook: clip.hook, showName: settings.prompt.showName,
                   episodeNumber: input.number, accent: settings.accentColor, captionCues: output.captions, resolution: shortResolution, signal, capability: capability ?? undefined, logo });
                 output.body = video.slice(0, video.size, video.type.split(";")[0]);
+                // Read now: the body is dropped once saved, and the TXT/manifest come after the save.
+                output.delivery = { videoSpec: await probeShortVideo(output.body), captions: !!output.captions?.length };
                 if (input.format !== "bridge-connect-v2") {
                   if (output.body.type !== "video/mp4") throw new DOMException("縦型MP4の生成に失敗しました。", "NotSupportedError");
                   const startMs = Math.round(startSec * 1000), endMs = Math.round(endSec * 1000);
@@ -278,9 +281,25 @@ export async function runInstruction(input: Instruction, file: File | undefined,
             output.manifestId ??= await drive.reserve();
             await persist();
             const parent = input.feature ? { episodeId: input.episodeId, title, number: input.number } : undefined;
-            const manifest = { schemaVersion: 2, status: "pending_owner_approval", ...identity,
-              video: { driveFileId: output.id }, ...(parent ? { parent } : {}), title, description: social ?? description,
-              hashtags: [], range: { startMs: pub.startMs, endMs: pub.endMs } };
+            const names = { video: `connect-${input.jobId}-${role}.mp4`, manifest: `connect-${input.jobId}-${role}-manifest.json`,
+              text: `connect-${input.jobId}-${role}-text.txt` };
+            // Still a candidate: CONNECT's automatic production never approves publication.
+            const manifest: ShortManifest & { video: { driveFileId: string } } = {
+              schemaVersion: 2, status: "pending_owner_approval", ...identity,
+              video: { driveFileId: output.id, filename: names.video, mimeType: output.saved.mime }, ...(parent ? { parent } : {}),
+              title, description: social ?? description, hashtags: [], range: { startMs: pub.startMs, endMs: pub.endMs },
+              ...deliveryDetails({ files: names, parent, rssGuid: null, range: { startMs: pub.startMs, endMs: pub.endMs },
+                videoSpec: output.delivery?.videoSpec ?? null, captions: output.delivery?.captions }),
+              videoSha256: output.saved.sha256,
+            };
+            // Journals written before the TXT existed resume without one rather than guessing its content.
+            if (output.delivery && !output.text) {
+              output.textId ??= await drive.reserve();
+              await persist();
+              output.text = await drive.save(output.textId, input.jobId, role + "-text",
+                new Blob([shortPostText(manifest)], { type: "text/plain" }), () => {}, { ...identity, studioRole: "text" });
+              await persist();
+            }
             output.manifest = await drive.save(output.manifestId, input.jobId, role + "-manifest",
               new Blob([JSON.stringify(manifest)], { type: "application/json" }), () => {}, { ...identity, studioRole: "manifest" });
             await persist();
@@ -292,7 +311,8 @@ export async function runInstruction(input: Instruction, file: File | undefined,
           ...(direction ? { direction, videoProfile, generatedCopy: journal.copy ?? {}, shortfall: input.shorts - (journal.clips?.length ?? 0) } : {}),
           generation: "complete", storage: "complete", publication: "approval-required",
           outputs: outputs.map(({ key: role }) => ({ role, ...journal.outputs[role].saved,
-            productionMs: journal.outputs[role].elapsedMs, publisherManifestId: journal.outputs[role].manifest?.driveFileId })),
+            productionMs: journal.outputs[role].elapsedMs, publisherManifestId: journal.outputs[role].manifest?.driveFileId,
+            ...(journal.outputs[role].text ? { publisherTextId: journal.outputs[role].text!.driveFileId } : {}) })),
           elapsedMs: journal.startedAt ? Date.now() - journal.startedAt : null,
           usage: await usage(),
           completedAt: new Date().toISOString() };

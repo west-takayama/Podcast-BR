@@ -1,3 +1,4 @@
+import type { VideoSpec } from "../../lib/shortDelivery";
 import type { VideoProfile } from "../../lib/video/profiles";
 import type { Instruction } from "./contract";
 import type { FailureDetail } from "./failure";
@@ -5,7 +6,9 @@ import type { DisplayCue } from "../../lib/video/captionAlignment";
 import type { Clip, UploadedAudio } from "../../lib/gemini";
 
 export type SavedOutput = { driveFileId: string; sha256: string; bytes: number; mime: string };
-type Output = { id: string; body?: Blob; captions?: DisplayCue[]; opfs?: string; saved?: SavedOutput; elapsedMs?: number; manifestId?: string; manifest?: SavedOutput; publisher?: { candidateId: string; versionId: string; startMs: number; endMs: number } };
+type Output = { id: string; body?: Blob; captions?: DisplayCue[]; opfs?: string; saved?: SavedOutput; elapsedMs?: number; manifestId?: string; manifest?: SavedOutput; publisher?: { candidateId: string; versionId: string; startMs: number; endMs: number };
+  /** A05-SHORT-R2: facts read at render time, and the post TXT saved before the manifest. */
+  delivery?: { videoSpec: VideoSpec | null; captions: boolean }; textId?: string; text?: SavedOutput };
 export type Journal = {
   usageId?: string;
   videoProfile?: VideoProfile | "legacy" | "standard";

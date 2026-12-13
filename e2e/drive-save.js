@@ -3,7 +3,12 @@ const assert = require("node:assert/strict");
 const { chromium } = require("playwright");
 
 const port = process.argv[2] || 4218;
-const folder = "14tBUxITSF8mdAx5eAtBqZvGeKbSq-oqu";
+// A staging build (both VITE_*_FOLDER_ID set at build and here) must use only its test folders.
+const productionFolders = ["14tBUxITSF8mdAx5eAtBqZvGeKbSq-oqu", "1DULFq2icNQ0WPKk9Vq0ju0inH0QhZeCq"];
+const staging = !!process.env.VITE_CANDIDATE_FOLDER_ID;
+const folder = process.env.VITE_CANDIDATE_FOLDER_ID || productionFolders[0];
+const postingFolder = process.env.VITE_POSTING_FOLDER_ID || productionFolders[1];
+const productionLeaks = [];
 const oauthResponse = `
   window.google = window.google || {};
   window.google.accounts = { oauth2: { initTokenClient(config) {
@@ -71,9 +76,14 @@ const answer = data => ({ candidates: [{ content: { parts: [{ text: JSON.stringi
     const verifiedIds = [];
     const uploadedRoles = [];
     const uploadedManifests = [];
+    const observedSpecs = [];
     let permitFolder = false;
+    let permitPosting = false;
+    const postingRequests = [];
     let reserve = 0;
     let failFirstManifest = true;
+    let failFirstText = true;
+    const texts = new Map();
     let manifestConflict = false;
     await page.route("https://www.googleapis.com/**", async route => {
       const request = route.request();
@@ -87,8 +97,16 @@ const answer = data => ({ candidates: [{ content: { parts: [{ text: JSON.stringi
       };
       const send = (status, json, headers = {}) => route.fulfill({ status, json, headers: { ...cors, ...headers } });
       if (method === "OPTIONS") return route.fulfill({ status: 204, headers: cors });
+      if (staging && productionFolders.some(id => request.url().includes(id) || (request.postData() ?? "").includes(id))) {
+        productionLeaks.push(request.url());
+      }
       assert.equal(request.headers().authorization, "Bearer fixture-token");
       assert(!url.pathname.includes("/permissions"), "sharing state stays unchanged");
+      if (url.pathname === `/drive/v3/files/${postingFolder}`) {
+        postingRequests.push(method);
+        return send(permitPosting ? 200 : 404, permitPosting
+          ? { id: postingFolder, mimeType: "application/vnd.google-apps.folder", capabilities: { canAddChildren: true } } : {});
+      }
       if (url.pathname === `/drive/v3/files/${folder}`) {
         return send(permitFolder ? 200 : 404, permitFolder
           ? { id: folder, mimeType: "application/vnd.google-apps.folder", capabilities: { canAddChildren: true } }
@@ -96,7 +114,7 @@ const answer = data => ({ candidates: [{ content: { parts: [{ text: JSON.stringi
       }
       if (url.pathname === "/drive/v3/files/generateIds") {
         reserve++;
-        return send(200, { ids: [`video-${reserve}`, `manifest-${reserve}`] });
+        return send(200, { ids: [`video-${reserve}`, `manifest-${reserve}`, `text-${reserve}`] });
       }
       if (url.pathname === "/drive/v3/files") {
         const id = url.searchParams.get("q").match(/value='([a-f0-9]+)'/)[1];
@@ -109,6 +127,7 @@ const answer = data => ({ candidates: [{ content: { parts: [{ text: JSON.stringi
       }
       if (url.pathname === "/upload/drive/v3/files" && method === "POST") {
         const metadata = request.postDataJSON();
+        if (metadata.parents?.includes(postingFolder)) postingRequests.push("upload");
         assert.deepEqual(metadata.parents, [folder]);
         assert(!metadata.permissions);
         assert.match(metadata.appProperties.versionId, /^[a-f0-9]{64}$/);
@@ -122,6 +141,28 @@ const answer = data => ({ candidates: [{ content: { parts: [{ text: JSON.stringi
         assert(metadata);
         const role = metadata.appProperties.studioRole;
         uploadedRoles.push(role);
+        if (role === "text") {
+          assert.equal(metadata.mimeType, "text/plain");
+          const body = new TextDecoder("utf-8", { fatal: true }).decode(request.postDataBuffer());
+          assert(!body.startsWith("\uFEFF"));
+          assert.match(body, /^【タイトル】\n短編[一二]\n/);
+          assert(body.includes("以下は管理情報です。投稿本文に含めないでください。"));
+          assert(body.includes("配信GUID: 未確認"), "unknown GUID is not guessed");
+          assert(body.includes("字幕の焼き込み なし"));
+          assert(body.includes("A00-DEC-20261213-02"));
+          const video = [...files.values()].find(entry => entry.metadata.appProperties.studioRole === "video" &&
+            entry.metadata.appProperties.versionId === metadata.appProperties.versionId);
+          assert(video, "the TXT follows its own video");
+          assert.equal(metadata.name.replace(/\.txt$/, ""), video.metadata.name.replace(/\.(mp4|webm)$/, ""), "same identifier stem");
+          if (failFirstText) {
+            // Not committed: the TXT must be retried without resending the video.
+            failFirstText = false;
+            return send(503, {});
+          }
+          texts.set(metadata.id, body);
+          files.set(metadata.id, { metadata });
+          return send(200, { id: metadata.id });
+        }
         if (role === "manifest") {
           const manifest = request.postDataJSON();
           assert.equal(manifest.candidateId, metadata.appProperties.candidateId);
@@ -132,11 +173,28 @@ const answer = data => ({ candidates: [{ content: { parts: [{ text: JSON.stringi
           assert(files.has(manifest.video.driveFileId));
           const copy = uploadedManifests.length === 2 ? "投稿文を改訂" :
             manifest.title === "短編一" ? "投稿の本文一" : "投稿の本文二";
-          assert.equal(manifest.description, copy + "\n\n本編 #42「合成回の本編」");
+          assert.equal(manifest.description, copy + "\n\n本編 第42回「合成回の本編」");
           assert.equal(manifest.parent.title, "合成回の本編");
           assert.equal(manifest.parent.number, "42");
           assert.match(manifest.parent.episodeId, /^[0-9a-f-]{36}$/);
           assert.equal(manifest.video.mimeType, files.get(manifest.video.driveFileId).metadata.mimeType);
+          const stem = files.get(manifest.video.driveFileId).metadata.name.replace(/\.(mp4|webm)$/, "");
+          assert.deepEqual(manifest.files, { video: manifest.video.filename, manifest: stem + ".json", text: stem + ".txt" });
+          assert.equal(metadata.name, stem + ".json");
+          assert([...files.values()].some(entry => entry.metadata.name === stem + ".txt"), "TXT is stored before the manifest");
+          assert.equal(manifest.source.rssGuid, null);
+          assert.equal(manifest.source.episodeNumber, "42");
+          assert.match(manifest.source.start, /^00:00:\d\d\.\d{3}$/);
+          assert.equal(manifest.aiUsage.captionsBurnedIn, false);
+          assert.equal(manifest.audience, null);
+          assert.equal(manifest.approval.state, "pending_owner_approval");
+          assert.equal(manifest.approval.decision, "A00-DEC-20261213-02");
+          assert(manifest.videoSpec, "spec read from the exported file");
+          // Default export is RETRO STANDARD (SNS): 720 x 1280, 30 fps. Recorded as read from the file.
+          assert.equal(manifest.videoSpec.width, 720);
+          assert.equal(manifest.videoSpec.height, 1280);
+          assert.equal(manifest.videoSpec.frameRate, 30);
+          observedSpecs.push(manifest.videoSpec);
           uploadedManifests.push(manifest);
           if (failFirstManifest) {
             // The server committed but the client lost the response. Hide the
@@ -185,11 +243,12 @@ const answer = data => ({ candidates: [{ content: { parts: [{ text: JSON.stringi
     await page.getByText("Googleドライブへ保存", { exact: true }).click();
     await page.getByRole("status").filter({ hasText: "Google Drive：接続済み・保存先確認済み" }).waitFor();
     assert.equal(await page.getByLabel("OAuthクライアントID").count(), 0);
-    const save = page.getByRole("button", { name: "完成動画をまとめてGoogleドライブに保存" });
+    const save = page.getByRole("button", { name: "完成動画をまとめて候補として保存" });
     await save.click();
-    await page.getByText(/完了 1本、失敗 1本/).waitFor();
-    assert.deepEqual(uploadedRoles, ["video", "manifest", "video", "manifest"]);
-    assert.equal(files.size, 4, "server committed both pairs despite lost response");
+    await page.getByText(/完了 0本、失敗 2本/).waitFor();
+    // Clip one: the TXT failed before commit. Clip two: the manifest committed but its response was lost.
+    assert.deepEqual(uploadedRoles, ["video", "text", "video", "text", "manifest"]);
+    assert.equal(files.size, 4, "two videos, plus clip two's TXT and committed manifest");
     const firstId = uploadedManifests[0].candidateId;
     // Drive listings may lag immediately after completion. The same reserved IDs must be retried.
     let hideOnce = true;
@@ -202,24 +261,63 @@ const answer = data => ({ candidates: [{ content: { parts: [{ text: JSON.stringi
       return route.fulfill({ json: { files: [video] }, headers: { "access-control-allow-origin": "*" } });
     });
     await page.getByRole("button", { name: "失敗分だけ再試行" }).click();
-    await page.getByText(/完了 1本、失敗 0本/).waitFor();
-    assert(manifestConflict && verifiedIds.includes("manifest-1"));
+    await page.getByText(/完了 2本、失敗 0本/).waitFor();
+    assert(manifestConflict && verifiedIds.includes("manifest-2") && verifiedIds.includes("text-2"));
     assert.equal(reserve, 2, "retry reuses the same reserved IDs");
-    assert.equal(uploadedRoles.length, 4, "retry does not send a second video or manifest body");
-    assert.equal(files.size, 4);
+    assert.deepEqual(uploadedRoles.slice(5), ["text", "manifest"], "retry sends only the missing TXT and manifest, never a video");
+    assert.equal(uploadedRoles.filter(role => role === "video").length, 2);
+    assert.equal(files.size, 6);
+    assert.equal(new Set([...files.values()].map(entry => entry.metadata.name)).size, 6, "no duplicate file names");
     assert.equal(await save.isDisabled(), true);
     const edited = page.locator(".clip-result").filter({ has: page.getByRole("heading", { name: "短編一" }) });
     await edited.getByText("投稿文・ハッシュタグ", { exact: true }).click();
     await edited.getByLabel("投稿文（短編一）").fill("投稿文を改訂");
     await save.click();
     await page.getByText(/完了 1本、失敗 0本/).waitFor();
-    assert.equal(files.size, 6, "revised metadata creates one new pair and retains old files");
-    assert.equal(uploadedManifests[2].candidateId, firstId);
-    assert.notEqual(uploadedManifests[2].versionId, uploadedManifests[0].versionId);
+    assert.equal(files.size, 9, "revised metadata creates one new set and retains old files");
+    assert.equal(texts.size, 3);
+    const revisedText = [...texts.values()].at(-1);
+    assert(revisedText.includes("【本文】\n投稿文を改訂\n\n本編 第42回「合成回の本編」\n"), "TXT follows the edited post");
+    console.log("observed export spec:", JSON.stringify(observedSpecs[0]));
+    // uploadedManifests[1] is 短編一 (saved on retry); [2] is its revision.
+    assert.equal(uploadedManifests[1].title, "短編一");
+    assert.equal(uploadedManifests[2].candidateId, uploadedManifests[1].candidateId);
+    assert.notEqual(uploadedManifests[2].candidateId, firstId);
+    assert.notEqual(uploadedManifests[2].versionId, uploadedManifests[1].versionId);
     const latest = page.getByRole("link", { name: uploadedManifests[2].versionId.slice(0, 12) });
     assert(await latest.isVisible());
     assert.match(await latest.locator("..").innerText(), /保存時の最新版/);
+    const beforeDelivery = geminiRequests;
     assert.equal(await save.isDisabled(), true);
+
+    // Posting delivery: approval notice, cancel, ID-checked folder grant, and a WebM export is refused.
+    await page.getByText(/CEO決裁により公開承認となります/).first().waitFor();
+    const second = page.locator("details li").filter({ has: page.locator("strong", { hasText: "短編二" }) });
+    const deliver = second.getByRole("button", { name: "投稿用に納品" });
+    page.once("dialog", dialog => { assert.match(dialog.message(), /公開承認/); dialog.dismiss(); });
+    await deliver.click();
+    assert.deepEqual(postingRequests, [], "cancelled delivery sends nothing");
+    page.once("dialog", dialog => dialog.accept());
+    await deliver.click();
+    await page.getByText("「04_ショート動画」へのアクセスを許可してから納品してください。").waitFor();
+    const grant = page.getByRole("button", { name: "「04_ショート動画」へのアクセスを許可" });
+    await page.evaluate(() => { window.testFolder = "wrong-folder"; });
+    await grant.click();
+    await page.getByText("指定の「04_ショート動画」フォルダを選択してください。").waitFor();
+    assert(await grant.isVisible(), "a folder with another ID is not accepted");
+    permitPosting = true;
+    await page.evaluate(id => { window.testFolder = id; }, postingFolder);
+    await grant.click();
+    await page.getByText("「04_ショート動画」へのアクセスを確認しました。").waitFor();
+    page.once("dialog", dialog => dialog.accept());
+    await deliver.click();
+    const blocked = second.getByRole("alert");
+    await blocked.waitFor();
+    assert.match(await blocked.innerText(), /投稿用に納品できません。.*video\/webm.*MP4が必要/);
+    assert(!postingRequests.includes("upload"), "nothing is written to the posting folder");
+    assert.equal(await second.getByRole("button", { name: "候補として保存" }).count(), 0, "candidate save is unaffected");
+    assert.equal(geminiRequests, beforeDelivery, "delivery makes no Gemini request");
+
     const nav = page.locator("nav");
     await nav.getByRole("button", { name: "設定", exact: true }).click();
     await page.getByRole("button", { name: "Googleとの接続を解除" }).click();
@@ -244,7 +342,8 @@ const answer = data => ({ candidates: [{ content: { parts: [{ text: JSON.stringi
     assert.equal(await page.getByLabel("Picker用ブラウザ制限キー").inputValue(), persisted.config.pickerKey);
     await page.getByRole("status").filter({ hasText: "Google Drive：未接続" }).waitFor();
     assert.deepEqual(errors, []);
-    console.log("OK: Drive batch/retry, versioned metadata, saved browser settings, memory-only token");
+    assert.deepEqual(productionLeaks, [], "a staging build never reaches 01 or 04");
+    console.log((staging ? "OK (staging folders only): " : "OK: ") + "Drive batch/retry, versioned metadata, saved browser settings, memory-only token");
   } finally {
     await browser.close();
   }
