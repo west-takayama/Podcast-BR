@@ -73,6 +73,29 @@ export interface ClipOptions {
 }
 
 /**
+ * 開いた録音は、その録音を使っている間だけ取っておく。
+ *
+ * MP3 には目次が無いので、55分の場所を読むには頭から数え直すしかない。
+ * 試聴・字幕・書き出しのたびに開き直すと、長い回ほど毎回待たせる。
+ */
+const openRecordings = new WeakMap<Blob, Input>();
+
+async function withRecording<T>(file: Blob, use: (input: Input) => Promise<T>): Promise<T> {
+  let input = openRecordings.get(file);
+  if (!input) {
+    input = new Input({ formats: ALL_FORMATS, source: new BlobSource(file) });
+    openRecordings.set(file, input);
+  }
+  try {
+    return await use(input);
+  } catch (error) {
+    // 読めなくなった状態を持ち越さない。次は開き直す
+    if (openRecordings.get(file) === input) openRecordings.delete(file);
+    throw error;
+  }
+}
+
+/**
  * この端末で使えるコーデックを決める。
  *
  * SNS 投稿向けの H.264 + AAC を優先し、端末が対応しなければ WebM を選ぶ。
@@ -208,8 +231,7 @@ function pcmWav(buffer: AudioBuffer): ArrayBuffer {
 
 /** Use PCM for the short transcription excerpt so MP3 priming does not shift its clock. */
 export async function prepareCaptionAudio(file: Blob, startSec: number, endSec: number, signal?: AbortSignal) {
-  const input = new Input({ formats: ALL_FORMATS, source: new BlobSource(file) });
-  try {
+  return withRecording(file, async input => {
     const { buffer } = await measureStage("caption-audio-decode", () => decodeRecordingRange(input, startSec, endSec, signal));
     const planes = Array.from({ length: buffer.numberOfChannels }, (_, c) => buffer.getChannelData(c));
     const activity = detectActivity(planes, buffer.sampleRate);
@@ -234,20 +256,15 @@ export async function prepareCaptionAudio(file: Blob, startSec: number, endSec: 
     const rendered = await context.startRendering();
     signal?.throwIfAborted();
     return { wav: pcmWav(rendered), activity };
-  } finally {
-    input.dispose();
-  }
+  });
 }
 
 /** The preview plays the same sample range as export without MP3 delay. */
 export async function createCaptionPreview(file: Blob, startSec: number, endSec: number): Promise<Blob> {
-  const input = new Input({ formats: ALL_FORMATS, source: new BlobSource(file) });
-  try {
+  return withRecording(file, async input => {
     const { buffer } = await decodeRecordingRange(input, startSec, endSec);
     return new Blob([pcmWav(buffer)], { type: "audio/wav" });
-  } finally {
-    input.dispose();
-  }
+  });
 }
 
 /**
@@ -258,38 +275,29 @@ export async function createCaptionPreview(file: Blob, startSec: number, endSec:
  * 書き出しの瞬間に分かるのでは遅いので、選んだ直後に確かめられるようにする。
  */
 export async function inspectVideo(file: Blob): Promise<{ hasVideo: boolean; decodable: boolean }> {
-  const input = new Input({ formats: ALL_FORMATS, source: new BlobSource(file) });
-  try {
+  return withRecording(file, async input => {
     const track = await input.getPrimaryVideoTrack();
     return { hasVideo: !!track, decodable: track ? await track.canDecode().catch(() => false) : false };
-  } finally {
-    input.dispose();
-  }
+  });
 }
 
 /** Read container metadata without decoding or sending the stored episode. */
 export async function inspectClipSource(file: Blob): Promise<{ durationSec: number; hasVideo: boolean }> {
-  const input = new Input({ formats: ALL_FORMATS, source: new BlobSource(file) });
-  try {
+  return withRecording(file, async input => {
     const track = await input.getPrimaryAudioTrack();
     if (!track || !(await track.canDecode())) throw new Error("音声を読み取れませんでした");
     const durationSec = await track.computeDuration();
     if (!(durationSec > 0) || !Number.isFinite(durationSec)) throw new Error("音声の長さを読み取れませんでした");
     const video = await input.getPrimaryVideoTrack();
     return { durationSec, hasVideo: !!video && await video.canDecode().catch(() => false) };
-  } finally {
-    input.dispose();
-  }
+  });
 }
 
 export async function captionActivityForRange(file: Blob, startSec: number, endSec: number, signal?: AbortSignal) {
-  const input = new Input({ formats: ALL_FORMATS, source: new BlobSource(file) });
-  try {
+  return withRecording(file, async input => {
     const { buffer } = await decodeRecordingRange(input, startSec, endSec, signal);
     return detectActivity(Array.from({ length: buffer.numberOfChannels }, (_, ch) => buffer.getChannelData(ch)), buffer.sampleRate);
-  } finally {
-    input.dispose();
-  }
+  });
 }
 
 /** 表紙(カバー画像)の候補。選ぶための小さな絵と、その時刻。 */
@@ -313,34 +321,35 @@ export async function sampleCoverFrames(
   count = 6,
   thumbHeight = 240,
 ): Promise<CoverCandidate[]> {
-  const input = new Input({ formats: ALL_FORMATS, source: new BlobSource(file) });
-  const track = await input.getPrimaryVideoTrack();
-  // 復号できない映像から表紙は作れない。ここで空を返し、呼び出し側に伝える
-  if (!track || !(await track.canDecode())) return [];
-  const sink = new VideoSampleSink(track);
-  // 両端は切り替わりの途中に当たりやすいので、内側に寄せて等間隔に取る
-  const span = Math.max(0, endSec - startSec);
-  const stamps = Array.from(
-    { length: count },
-    (_, i) => startSec + (span * (i + 0.5)) / count,
-  );
+  return withRecording(file, async input => {
+    const track = await input.getPrimaryVideoTrack();
+    // 復号できない映像から表紙は作れない。ここで空を返し、呼び出し側に伝える
+    if (!track || !(await track.canDecode())) return [];
+    const sink = new VideoSampleSink(track);
+    // 両端は切り替わりの途中に当たりやすいので、内側に寄せて等間隔に取る
+    const span = Math.max(0, endSec - startSec);
+    const stamps = Array.from(
+      { length: count },
+      (_, i) => startSec + (span * (i + 0.5)) / count,
+    );
 
-  const out: CoverCandidate[] = [];
-  const canvas = document.createElement("canvas");
-  const ctx = canvas.getContext("2d")!;
-  let i = 0;
-  for await (const sample of sink.samplesAtTimestamps(stamps)) {
-    const atSec = stamps[i++];
-    if (!sample) continue;
-    const w = sample.displayWidth;
-    const h = sample.displayHeight;
-    canvas.height = thumbHeight;
-    canvas.width = Math.max(1, Math.round((w / h) * thumbHeight));
-    ctx.drawImage(sample.toCanvasImageSource(), 0, 0, canvas.width, canvas.height);
-    sample.close();
-    out.push({ atSec, thumb: canvas.toDataURL("image/jpeg", 0.7) });
-  }
-  return out;
+    const out: CoverCandidate[] = [];
+    const canvas = document.createElement("canvas");
+    const ctx = canvas.getContext("2d")!;
+    let i = 0;
+    for await (const sample of sink.samplesAtTimestamps(stamps)) {
+      const atSec = stamps[i++];
+      if (!sample) continue;
+      const w = sample.displayWidth;
+      const h = sample.displayHeight;
+      canvas.height = thumbHeight;
+      canvas.width = Math.max(1, Math.round((w / h) * thumbHeight));
+      ctx.drawImage(sample.toCanvasImageSource(), 0, 0, canvas.width, canvas.height);
+      sample.close();
+      out.push({ atSec, thumb: canvas.toDataURL("image/jpeg", 0.7) });
+    }
+    return out;
+  });
 }
 
 /**
@@ -359,57 +368,58 @@ export async function renderCover(opts: {
   accent: string;
   signal?: AbortSignal;
 }): Promise<Blob> {
-  const input = new Input({ formats: ALL_FORMATS, source: new BlobSource(opts.videoFile) });
-  const track = await input.getPrimaryVideoTrack();
-  if (!track) throw new Error("動画の映像を読み取れませんでした");
-  const sink = new VideoSampleSink(track);
+  return withRecording(opts.videoFile, async input => {
+    const track = await input.getPrimaryVideoTrack();
+    if (!track) throw new Error("動画の映像を読み取れませんでした");
+    const sink = new VideoSampleSink(track);
 
-  // 描き終わるまで sample を閉じられない(toCanvasImageSource が中身を指すため)。
-  // 閉じ忘れると WebCodecs のバッファが GC 任せになり警告が出るので、
-  // 描画まで済ませてから確実に閉じる。
-  const canvas = document.createElement("canvas");
-  canvas.width = CLIP_WIDTH;
-  canvas.height = CLIP_HEIGHT;
-  const ctx = canvas.getContext("2d")!;
-  let drawn = false;
+    // 描き終わるまで sample を閉じられない(toCanvasImageSource が中身を指すため)。
+    // 閉じ忘れると WebCodecs のバッファが GC 任せになり警告が出るので、
+    // 描画まで済ませてから確実に閉じる。
+    const canvas = document.createElement("canvas");
+    canvas.width = CLIP_WIDTH;
+    canvas.height = CLIP_HEIGHT;
+    const ctx = canvas.getContext("2d")!;
+    let drawn = false;
 
-  for await (const sample of sink.samplesAtTimestamps([opts.atSec])) {
-    if (!sample) break;
-    try {
-      // 表紙に字幕と波形は要らない。見出しだけを大きく見せる
-      drawFrame(
-        ctx,
-        {
-          hook: opts.hook,
-          showName: opts.showName,
-          accent: opts.accent,
-        },
-        [],
-        new Float32Array(0),
-        0,
-        1,
-        {
-          width: sample.displayWidth,
-          height: sample.displayHeight,
-          image: sample.toCanvasImageSource(),
-        },
-        { bars: false, timeBar: false },
-      );
-      drawn = true;
-    } finally {
-      sample.close();
+    for await (const sample of sink.samplesAtTimestamps([opts.atSec])) {
+      if (!sample) break;
+      try {
+        // 表紙に字幕と波形は要らない。見出しだけを大きく見せる
+        drawFrame(
+          ctx,
+          {
+            hook: opts.hook,
+            showName: opts.showName,
+            accent: opts.accent,
+          },
+          [],
+          new Float32Array(0),
+          0,
+          1,
+          {
+            width: sample.displayWidth,
+            height: sample.displayHeight,
+            image: sample.toCanvasImageSource(),
+          },
+          { bars: false, timeBar: false },
+        );
+        drawn = true;
+      } finally {
+        sample.close();
+      }
+      break;
     }
-    break;
-  }
-  if (!drawn) throw new Error("その位置のコマを取り出せませんでした");
+    if (!drawn) throw new Error("その位置のコマを取り出せませんでした");
 
-  return await new Promise<Blob>((resolve, reject) =>
-    canvas.toBlob(
-      (b) => (b ? resolve(b) : reject(new Error("表紙を書き出せませんでした"))),
-      "image/jpeg",
-      0.92,
-    ),
-  );
+    return await new Promise<Blob>((resolve, reject) =>
+      canvas.toBlob(
+        (b) => (b ? resolve(b) : reject(new Error("表紙を書き出せませんでした"))),
+        "image/jpeg",
+        0.92,
+      ),
+    );
+  });
 }
 
 /** 元動画のコマ。VideoSample は width/height を持たないので別扱いにする。 */
@@ -582,11 +592,13 @@ function drawFrame(
  * 縦型動画を H.264/AAC の MP4、または対応端末で WebM に書き出す。
  */
 export async function renderClip(opts: ClipOptions): Promise<Blob> {
+  return withRecording(opts.recording, input => renderFrom(input, opts));
+}
+
+async function renderFrom(input: Input, opts: ClipOptions): Promise<Blob> {
   const { startSec, endSec, onProgress, signal } = opts;
 
-
   onProgress?.(0.02);
-  const input = new Input({ formats: ALL_FORMATS, source: new BlobSource(opts.recording) });
   let output: Output | undefined;
   let canvas: HTMLCanvasElement | undefined;
   let reducedCanvas: HTMLCanvasElement | undefined;
@@ -715,7 +727,6 @@ export async function renderClip(opts: ClipOptions): Promise<Blob> {
   } finally {
     recordTiming("video-draw", drawingMs, completed);
     recordTiming("video-encode", encodingMs, completed);
-    input.dispose();
     if (output?.state === "started") await output.cancel().catch(() => {});
     if (canvas) canvas.width = canvas.height = 1;
     if (reducedCanvas) reducedCanvas.width = reducedCanvas.height = 1;

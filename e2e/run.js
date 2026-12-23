@@ -37,6 +37,7 @@ const SERVED = [
   "budget",                 // 予算の上限と台帳
   "music-studio",
   "saved-transcript",
+  "recording-reuse",        // 長い MP3 を毎回あたまから読み直さないか
   "connect-drive",          // CONNECT の一巡(制作指示つき)
   "connect-drive-v3",       // 同じ一巡を、以前の形式の指示で
   "connect-drive-legacy",

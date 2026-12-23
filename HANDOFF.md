@@ -44,7 +44,7 @@
 npm ci
 npm test; echo "exit=$?"   # 部品の検証。必ず終了コードで見る
 npm run build
-npm run e2e                # 画面ごしの検証。20本
+npm run e2e                # 画面ごしの検証。21本
 npm run dev                # 開発サーバー
 ```
 

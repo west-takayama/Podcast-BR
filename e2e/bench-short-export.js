@@ -47,7 +47,7 @@ const path = require("node:path");
         const prepared = await prepareCaptionAudio(audioFile, 0, seconds);
         const afterPreparation = performance.now();
         const blob = await renderClip({
-          audioFile, resolution, startSec: 0, endSec: seconds, hook: "録音", showName: "BRIDGE RADIO",
+          recording: audioFile, resolution, startSec: 0, endSec: seconds, hook: "録音", showName: "BRIDGE RADIO",
           accent: "#fac421", capability,
           captionCues: [{ atSec: 0.1, endSec: 1.5, text: "テスト", speaker: "A", emphasis: [], speakerColor: "#ffffff" }],
         });
