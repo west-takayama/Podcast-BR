@@ -1,5 +1,6 @@
 import { useEffect, useState, type Dispatch, type SetStateAction } from "react";
 import TimingDiagnostics from "./TimingDiagnostics";
+import ReliabilityDiagnostics from "./ReliabilityDiagnostics";
 import CopyButton from "./CopyButton";
 import { clearErrors, errorsAsText, loadErrors, summarize } from "../lib/errorLog";
 
@@ -429,6 +430,7 @@ export default function SettingsPanel({ settings, onChange, onClose, checkModels
       </p>
       </details>
 
+      <ReliabilityDiagnostics />
       <TimingDiagnostics />
       <ErrorLog />
 
