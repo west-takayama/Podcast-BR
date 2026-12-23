@@ -10,7 +10,11 @@ CEO: たそ ／ 統括: A00・ChatGPT ／ 開発: A05・Claude Code ／ 独立�
 
 ## サイクル1（2026-12-23）S01 失敗の内訳を数えられるようにする
 
-**判定: PASS**（mainへのマージなし。Draft PR で提出）
+**判定: PASS**（mainへのマージなし。Draft PR #76 で提出）
+
+- ブランチ: `development/studio-quality-01-reliability`
+- Draft PR: https://github.com/west-takayama/Podcast-BR/pull/76
+- CI: `build` success（`npm test` を含む） / `deploy` **skipped**（本番配備なし）
 
 ### 見つけた課題
 
@@ -74,6 +78,11 @@ purpose・model・attempt・status・error・elapsedMs・success・operationId�
 - `e2e/reliability.js` を追加。実際の IndexedDB に原因の違う記録を仕込み、
   設定画面に出ること、再読み込みで消えないことを確認。
 - 回帰: `npm test` 403項目 → 447項目、いずれも通過。終了コード 0。
+- `npx tsc --noEmit` clean、`npm run build` 成功。
+- ブラウザE2E: 新規1本を含む大半が通過。`publisher`・`analytics`・`clip-align` の
+  3本が落ちるが、**`origin/main` でも同じく落ちることを確認済み**で本サイクルの
+  回帰ではない。うち2本は検証環境が `apis.google.com` を遮断していることが原因と
+  見られる。`clip-align`（縦型寸法が 720x1280 になる）は原因未確認。
 
 ### 副作用
 
