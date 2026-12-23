@@ -83,8 +83,15 @@ export function compose(item, state, body, owner) {
 function api(path, ...args) {
   return JSON.parse(execFileSync("gh", ["api", path, ...args], { encoding: "utf8", maxBuffer: 64e6 }) || "null");
 }
-/** 100件ずつ最後まで読む。gh の --paginate は配列をつなげて出すので --slurp でまとめる。 */
-const all = path => api(`${path}${path.includes("?") ? "&" : "?"}per_page=100`, "--paginate", "--slurp").flat();
+/** 100件ずつ最後まで読む。gh の --paginate は1ページ目で黙って止まることがあるので使わない。 */
+function all(path) {
+  const rows = [];
+  for (let page = 1; ; page++) {
+    const next = api(`${path}${path.includes("?") ? "&" : "?"}per_page=100&page=${page}`);
+    rows.push(...next);
+    if (next.length < 100) return rows;
+  }
+}
 
 function load(repo, raw) {
   const comment = c => ({ id: c.id, author: c.user?.login, body: c.body ?? "", at: c.submitted_at ?? c.created_at });

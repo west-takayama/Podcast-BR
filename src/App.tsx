@@ -8,9 +8,10 @@ import { applyAccent } from "./lib/theme";
 import SettingsPanel from "./components/SettingsPanel";
 import DriveSettings from "./components/DriveSettings";
 import { DriveConnectionProvider } from "./components/DriveConnection";
+// 最初の画面でいつも使う。分けて読むと、本体を待ってから取りに行くぶん遅くなる
+import ShortsPanel from "./components/ShortsPanel";
 
 // 画面ごとに分けて、開いたときに読む。起動時に全部読むと、解析のぶん最初の描画が遅れる。
-const ShortsPanel = lazy(() => import("./components/ShortsPanel"));
 const HistoryPanel = lazy(() => import("./components/HistoryPanel"));
 
 const tabs = { create: "作成", shorts: "ショート", history: "履歴", settings: "設定" } as const;
