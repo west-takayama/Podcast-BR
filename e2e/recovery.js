@@ -25,6 +25,7 @@ run(async (browser, port) => {
       assert.deepEqual(errors, []);
     } finally { await ctx.close(); }
   };
+  let limited; // 上限に当たった時刻
   await Promise.all([
     // 候補だけ返って切れた → 候補は使う。頼み直さず、文章は音声から作る
     scenario({ analysis: () => partly }, async (page, log) => {
@@ -64,12 +65,13 @@ run(async (browser, port) => {
       assert.ok(Date.now() - started < 8000, "an unused model needs no waiting");
       assert.ok(new Set(log.of("analysis").map(g => g.model)).size === 2);
     }, ["gemini-3.5-flash", "gemini-3-flash"]),
-    scenario({ copy: ({ count }) => count <= 2 ? perMinute : undefined }, async (page, log) => {
+    // 全部のモデルが上限 → 言われた秒数だけ待って、自動で一度だけ試し直す
+    scenario({ copy: () => Date.now() - (limited ??= Date.now()) < 6000 ? perMinute : undefined }, async (page, log) => {
       const started = Date.now();
       await pick(page); await done(page);
       const sec = (Date.now() - started) / 1000;
       assert.ok(sec > 5 && sec < 25, `waits as long as the server says: ${sec}`);
-      assert.equal(log.of("copy").length, 3);
+      assert.equal(log.of("copy").filter(g => g.model === log.of("copy").at(-1).model).length, 2, "one automatic retry");
     }),
     scenario({ copy: () => perDay }, async (page, log) => {
       await pick(page);
