@@ -7,11 +7,11 @@ import type { PodcastEntry } from "../publisher/podcast/model";
 import { comparisons, day, periods, seriesKey, type Period, type Row } from "./model";
 
 export const labels: Record<string, string> = {
-  spotify: "Spotify", instagram: "Instagram", tiktok: "TikTok", youtube: "YouTube", studio: "AI STUDIO",
+  spotify: "Spotify", instagram: "Instagram", tiktok: "TikTok", youtube: "YouTube", x: "X", threads: "Threads", studio: "AI STUDIO",
   plays: "再生・表示", followers: "フォロワー", followerChange: "フォロワー増減", likes: "いいね", comments: "コメント",
   shares: "シェア", publications: "配信件数", responses: "リスナー反応", audioMinutes: "音声編集時間", aiMinutes: "AI処理時間",
   shortMinutes: "ショート生成時間", prepMinutes: "投稿準備時間", humanMinutes: "人間の操作時間",
-  metricool: "Metricool", "spotify-creators": "Spotify for Creators", manual: "手動入力",
+  metricool: "Metricool", "platform-api": "媒体の公式API", "spotify-creators": "Spotify for Creators", manual: "手動入力",
   measured: "実測", estimated: "推定", missing: "未取得", count: "件", min: "分",
 };
 

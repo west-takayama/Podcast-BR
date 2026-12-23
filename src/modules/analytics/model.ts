@@ -1,7 +1,8 @@
 export const schema = "bridge-radio.analytics.v1";
 export const metrics = ["plays", "followers", "followerChange", "likes", "comments", "shares", "publications", "responses", "audioMinutes", "aiMinutes", "shortMinutes", "prepMinutes", "humanMinutes"] as const;
-export const platforms = ["spotify", "instagram", "tiktok", "youtube", "studio"] as const;
-export const sources = ["metricool", "spotify-creators", "manual"] as const;
+export const platforms = ["spotify", "instagram", "tiktok", "youtube", "x", "threads", "studio"] as const;
+// platform-api: 投稿エンジンが媒体の公式APIから読んだ、投稿ごとの累計。
+export const sources = ["metricool", "spotify-creators", "platform-api", "manual"] as const;
 export const qualities = ["measured", "estimated", "manual", "missing"] as const;
 export const topics = ["対話", "体験談", "制作", "時事", "その他"] as const;
 export type Metric = typeof metrics[number];
@@ -39,6 +40,8 @@ export function validate(row: unknown): Row {
   }
   const definitionOK = v.source === "metricool" ? catalog[v.platform]?.[v.metric]?.includes(v.definition)
     : v.source === "spotify-creators" ? v.platform === "spotify" && ["plays","followers","responses","publications"].includes(v.metric) && v.definition === "spotify-" + v.metric
+    : v.source === "platform-api" ? ["instagram","tiktok","youtube","x","threads"].includes(v.platform) && ["plays","likes","comments","shares"].includes(v.metric) &&
+      v.definition === "platform-" + v.metric && v.basis === "lifetime"
     : v.definition === "manual-" + v.metric && ["manual","estimated","missing"].includes(v.quality);
   if (!definitionOK) throw new Error("取得元と指標の定義が一致しません。");
   return Object.fromEntries(keys.filter(key => Object.prototype.hasOwnProperty.call(v, key)).map(key => [key, v[key as keyof Row]]).filter(([key, value]) => key !== "basis" || value !== "interval")) as Row;
