@@ -7,7 +7,7 @@
 // 画面で見せている「00:00 オープニング」の形をそのまま編集させて、
 // 読み取り直す。行の追加も削除も並べ替えも、テキストとして自然にできる。
 
-import { parseTimestamp } from "./id3";
+import { formatTimecode, parseTimestamp } from "./timecode";
 
 export interface Chapter {
   time: string;
@@ -17,14 +17,6 @@ export interface Chapter {
 /** 画面に出している形。1行に1つ。 */
 export function formatChapters(chapters: Chapter[]): string {
   return chapters.map((c) => `${c.time} ${c.label}`).join("\n");
-}
-
-/** 秒を "MM:SS" に整える。60分を超えても分表記のまま(例 "72:30")。 */
-function toTimecode(ms: number): string {
-  const total = Math.max(0, Math.round(ms / 1000));
-  const m = Math.floor(total / 60);
-  const s = total % 60;
-  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
 }
 
 export interface ParsedChapters {
@@ -57,7 +49,7 @@ export function parseChapters(text: string): ParsedChapters {
       dropped.push(line);
       continue;
     }
-    chapters.push({ time: toTimecode(ms), label: m[2].trim() });
+    chapters.push({ time: formatTimecode(Math.round(ms / 1000)), label: m[2].trim() });
   }
 
   // 時刻順に並べ直す。打ち足した行が途中に入っても正しい順で埋まる

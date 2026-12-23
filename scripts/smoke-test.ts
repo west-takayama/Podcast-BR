@@ -1,17 +1,12 @@
 // 音声処理とプロンプト生成の検証スモークテスト。
 // 実行: npx tsx scripts/smoke-test.ts
-import {
-  Analyzer,
-  HighPassFilter,
-  NoiseReducer,
-  SilenceTrimmer,
-  applyGain,
-} from "../src/lib/audio/dsp";
 import { decodeWav, parseWavHeader, decodeBlock } from "../src/lib/audio/wav";
-import { encodeMp3 } from "../src/lib/audio/mp3";
-import { buildPrompt, DEFAULT_PROMPT_CONFIG } from "../src/lib/prompt";
-import { parseBackup, unsavedSince } from "../src/lib/backup";
-import { buildId3Tag, readId3Summary } from "../src/lib/id3";
+import { decimationFactor, encodeMp3 } from "../src/lib/audio/mp3";
+import { LowPassFilter, PauseFinder } from "../src/lib/audio/speech";
+import { buildCopyPrompt, DEFAULT_PROMPT_CONFIG, emptyFacts } from "../src/lib/prompt";
+import { unverified } from "../src/lib/grounding";
+import { parseTimestamp } from "../src/lib/timecode";
+import { wrapJapanese } from "../src/lib/video/wrap";
 import { DEFAULT_SETTINGS, loadSettings, portableSettings, saveSettings } from "../src/lib/settings";
 import {
   __testAnswerFrom,
@@ -24,34 +19,12 @@ import {
   snapChapters,
   transcriptToText,
 } from "../src/lib/gemini";
-import { PauseDetector } from "../src/lib/audio/dsp";
-import { ANALYZE_SHARE, overallProgress, estimateRemainingMs, formatDuration } from "../src/lib/progress";
-import { wrapJapanese } from "../src/lib/image";
-import { Diagnostics } from "../src/lib/audio/diagnostics";
-import { captionsForRange, speechRuns, splitCaption } from "../src/lib/video/clip";
-import { decimationFactor } from "../src/lib/audio/mp3";
 import { buildInsights, digestForPrompt, normalizeWord } from "../src/lib/insights";
 import { hitToClip, normalize, searchEpisodes } from "../src/lib/search";
-import { MixedReader, dbToGain, matchGainsDb, MAX_BOOST_DB } from "../src/lib/audio/mix";
-import {
-  BANDS,
-  MAX_TONE_DB,
-  SpectrumMeter,
-  matchToneDb,
-  solveFilterGains,
-  toneFilters,
-  toneLevelShiftDb,
-  toneResponseDb,
-} from "../src/lib/audio/tone";
-import type { ToneCurve } from "../src/lib/audio/tone";
-import { LoudnessMeter } from "../src/lib/audio/loudness";
-import type { BlockHandler, BlockReader } from "../src/lib/audio/source";
-import { LowPassFilter, SpeechLeveler, LEVELER_MAX_DB } from "../src/lib/audio/dsp";
-import { parseTimestamp } from "../src/lib/id3";
-import { __testNormalizeClips, __testThrowForStatus, reasonFrom } from "../src/lib/gemini";
+import { __testNormalizeClips, __testNormalizeTopics, __testThrowForStatus, reasonFrom } from "../src/lib/gemini";
 import { castLine, parseCast, withCast } from "../src/lib/cast";
 import { formatChapters, parseChapters } from "../src/lib/chapters";
-import { backupFileName, buildBackup, parseBackup } from "../src/lib/backup";
+import { backupFileName, buildBackup, parseBackup, unsavedSince } from "../src/lib/backup";
 import { suggestTopics } from "../src/lib/gemini";
 import { clearPlan, loadPlan, planAsText, savePlan } from "../src/lib/plan";
 
@@ -131,135 +104,6 @@ function makeWav(bits: 16 | 24 | 32, float: boolean, channels: number, seconds =
     check("ブロック分割でも同じ値", maxDiff === 0, `最大差 ${maxDiff}`);
   }
 
-  console.log("\n[3] ハイパスフィルタ — 低域だけが落ちること");
-  {
-    const low = new Float32Array(SR);
-    const mid = new Float32Array(SR);
-    for (let i = 0; i < SR; i++) {
-      low[i] = 0.5 * Math.sin((2 * Math.PI * 40 * i) / SR);
-      mid[i] = 0.5 * Math.sin((2 * Math.PI * 1000 * i) / SR);
-    }
-    const lowBefore = rmsDb(low), midBefore = rmsDb(mid);
-    new HighPassFilter(SR, 1).process([low], low.length);
-    new HighPassFilter(SR, 1).process([mid], mid.length);
-    const lowAfter = rmsDb(low, SR / 2), midAfter = rmsDb(mid, SR / 2);
-    check("40Hz が減衰する", lowBefore - lowAfter > 10, `${(lowBefore - lowAfter).toFixed(1)}dB 減衰`);
-    check("1kHz は保持される", Math.abs(midBefore - midAfter) < 1, `${(midBefore - midAfter).toFixed(2)}dB 変化`);
-  }
-
-  console.log("\n[4] ハイパスがブロック境界で不連続を生まないこと");
-  {
-    const make = () => { const a = new Float32Array(SR); for (let i = 0; i < SR; i++) a[i] = 0.4 * Math.sin(2 * Math.PI * 300 * i / SR); return a; };
-    const whole = make(), split = make();
-    new HighPassFilter(SR, 1).process([whole], whole.length);
-    // 1000サンプルずつ分割して同じフィルタ器に通す
-    const f = new HighPassFilter(SR, 1);
-    for (let i = 0; i < split.length; i += 1000) {
-      const view = split.subarray(i, Math.min(i + 1000, split.length));
-      f.process([view], view.length);
-    }
-    let maxDiff = 0;
-    for (let i = 0; i < whole.length; i++) maxDiff = Math.max(maxDiff, Math.abs(whole[i] - split[i]));
-    check("分割処理でも波形が一致", maxDiff < 1e-6, `最大差 ${maxDiff.toExponential(1)}`);
-  }
-
-  console.log("\n[5] ノイズ低減 — 無音部のノイズが下がり声は残ること");
-  {
-    const ch = new Float32Array(SR * 2);
-    for (let i = 0; i < ch.length; i++) {
-      const noise = (Math.random() - 0.5) * 0.02;
-      const voice = i >= SR ? 0.3 * Math.sin((2 * Math.PI * 1000 * i) / SR) : 0;
-      ch[i] = noise + voice;
-    }
-    const noiseBefore = rmsDb(ch, 0, SR), voiceBefore = rmsDb(ch, SR);
-    const an = new Analyzer(SR); an.push([ch], ch.length);
-    const { noiseFloor } = an.result();
-    new NoiseReducer(SR, noiseFloor).process([ch], ch.length);
-    const noiseAfter = rmsDb(ch, 0, SR), voiceAfter = rmsDb(ch, SR + SR * 0.1);
-    check("ノイズ区間が減衰する", noiseBefore - noiseAfter > 8, `${(noiseBefore - noiseAfter).toFixed(1)}dB 減衰`);
-    check("声区間はほぼ無加工", Math.abs(voiceBefore - voiceAfter) < 1.5, `${(voiceBefore - voiceAfter).toFixed(2)}dB 変化`);
-  }
-
-  console.log("\n[6] 正規化ゲイン — 小さい録音が持ち上がりピークを超えないこと");
-  {
-    const quiet = new Float32Array(SR * 2);
-    for (let i = 0; i < quiet.length; i++) quiet[i] = 0.02 * Math.sin(2 * Math.PI * 500 * i / SR);
-    const an = new Analyzer(SR); an.push([quiet], quiet.length);
-    const { gain } = an.result();
-    applyGain([quiet], quiet.length, gain);
-    let peak = 0; for (const v of quiet) peak = Math.max(peak, Math.abs(v));
-    check("音量が持ち上がる", gain > 2, `ゲイン ${(20 * Math.log10(gain)).toFixed(1)}dB`);
-    check("ピークが -1dBFS 以内", peak <= Math.pow(10, -1 / 20) + 1e-3, `ピーク ${(20 * Math.log10(peak)).toFixed(2)}dBFS`);
-  }
-
-  console.log("\n[7] 無音カット — 長い沈黙が詰まり、声が残ること");
-  {
-    const total = SR * 7; // 1秒 声 / 5秒 無音 / 1秒 声
-    const ch = new Float32Array(total);
-    for (let i = 0; i < total; i++) {
-      const t = i / SR;
-      const voiced = t < 1 || t >= 6;
-      ch[i] = (voiced ? 0.3 * Math.sin((2 * Math.PI * 1000 * i) / SR) : 0) + (Math.random() - 0.5) * 0.001;
-    }
-    const an = new Analyzer(SR); an.push([ch], ch.length);
-    const { noiseFloor } = an.result();
-    const trimmer = new SilenceTrimmer(SR, 1, noiseFloor);
-    const out: number[] = [];
-    const emit = (chs: Float32Array[], len: number) => { for (let i = 0; i < len; i++) out.push(chs[0][i]); };
-    // ブロック分割で流しても正しく動くこと
-    for (let i = 0; i < total; i += SR * 0.7 | 0) {
-      const n = Math.min((SR * 0.7) | 0, total - i);
-      trimmer.process([ch.subarray(i, i + n)], n, emit);
-    }
-    const removedSec = trimmer.finish(emit) / SR;
-    const outSec = out.length / SR;
-    check("無音が削られる", removedSec > 3 && removedSec < 4.6, `${removedSec.toFixed(2)}秒 削除`);
-    check("声の長さは保たれる", outSec > 2.4 && outSec < 4, `残り ${outSec.toFixed(2)}秒`);
-    const arr = Float32Array.from(out);
-    const loud = Array.from({ length: Math.floor(outSec * 10) }, (_, k) =>
-      rmsDb(arr, k * SR * 0.1, Math.min((k + 1) * SR * 0.1, arr.length)) > -30);
-    check("声が消えていない", loud.filter(Boolean).length >= 15, `${loud.filter(Boolean).length} フレームが有声`);
-  }
-
-  console.log("\n[8] 長い無音でも保留バッファが膨らまないこと");
-  {
-    const total = SR * 30; // 1秒 声 → 29秒 無音
-    const ch = new Float32Array(total);
-    for (let i = 0; i < SR; i++) ch[i] = 0.3 * Math.sin(2 * Math.PI * 1000 * i / SR);
-    const trimmer = new SilenceTrimmer(SR, 1, 1e-5);
-    let emitted = 0;
-    const emit = (_c: Float32Array[], len: number) => { emitted += len; };
-    for (let i = 0; i < total; i += SR) trimmer.process([ch.subarray(i, i + SR)], SR, emit);
-    trimmer.finish(emit);
-    check("29秒の無音がほぼ削除される", emitted / SR < 2.2, `出力 ${(emitted / SR).toFixed(2)}秒`);
-  }
-
-  console.log("\n[9] 全編無音・極小入力で落ちないこと");
-  {
-    const silent = [new Float32Array(SR), new Float32Array(SR)];
-    const an = new Analyzer(SR); an.push(silent, SR);
-    const r = an.result();
-    new HighPassFilter(SR, 2).process(silent, SR);
-    new NoiseReducer(SR, r.noiseFloor).process(silent, SR);
-    applyGain(silent, SR, r.gain);
-    const mp3 = await encodeMp3(silent, SR, 96);
-    check("全編無音でも MP3 化できる", mp3.byteLength > 0 && Number.isFinite(r.gain), `gain=${r.gain}`);
-
-    const tiny = [new Float32Array(10)];
-    const an2 = new Analyzer(SR); an2.push(tiny, 10);
-    check("10サンプルでも落ちない", Number.isFinite(an2.result().gain));
-  }
-
-  console.log("\n[10] 進捗と残り時間");
-  {
-    check("段階が進むと単調増加", overallProgress("analyze", 0.5) < overallProgress("process", 0.1));
-    check("最後は1未満に収まる", overallProgress("generate", 1) < 1);
-    check("序盤は推定しない", estimateRemainingMs(500, 0.01) === null);
-    const rem = estimateRemainingMs(10000, 0.25);
-    check("半分未満なら残りが経過より長い", rem !== null && rem > 10000, `残り ${rem && (rem / 1000).toFixed(0)}秒`);
-    check("表示整形", formatDuration(65000) === "1分05秒" && formatDuration(30000) === "30秒");
-  }
-
   console.log("\n[11] モデル一覧の絞り込みと優先順位");
   {
     const catalog = {
@@ -328,7 +172,7 @@ function makeWav(bits: 16 | 24 | 32, float: boolean, channels: number, seconds =
         !isPreviewModel("gemini-3-pro"));
   }
 
-  console.log("\n[12] 告知画像の折り返しと禁則処理");
+  console.log("\n[12] 見出し・字幕の折り返しと禁則処理");
   {
     // measureText を全角1文字=1単位とみなす簡易実装で代用する
     const ctx = { measureText: (t: string) => ({ width: [...t].length }) } as CanvasRenderingContext2D;
@@ -346,19 +190,28 @@ function makeWav(bits: 16 | 24 | 32, float: boolean, channels: number, seconds =
   {
     // 3秒 声 / 1.5秒 無音 / 3秒 声 / 0.2秒 無音(短いので候補にしない) / 2秒 声
     const total = SR * 10;
-    const ch = new Float32Array(total);
-    const voiced = (t: number) => (t < 3) || (t >= 4.5 && t < 7.5) || (t >= 7.7);
-    for (let i = 0; i < total; i++) {
-      const t = i / SR;
-      ch[i] = (voiced(t) ? 0.3 * Math.sin(2*Math.PI*440*i/SR) : 0) + (Math.random()-0.5)*0.0005;
+    const make = (noise: number) => {
+      const ch = new Float32Array(total);
+      const voiced = (t: number) => t < 3 || (t >= 4.5 && t < 7.5) || t >= 7.7;
+      for (let i = 0; i < total; i++) ch[i] = (voiced(i / SR) ? 0.3 * Math.sin((2 * Math.PI * 440 * i) / SR) : 0) + (Math.random() - 0.5) * noise;
+      return ch;
+    };
+    const find = (ch: Float32Array, block: number) => {
+      const finder = new PauseFinder(SR);
+      for (let i = 0; i < ch.length; i += block) { const part = ch.subarray(i, i + block); finder.push(part, part.length); }
+      return finder.result();
+    };
+    for (const [name, noise] of [["静かな部屋", 0.0005], ["ざわつく部屋", 0.02], ["完全な無音", 0]] as const) {
+      const ch = make(noise), found = find(ch, SR);
+      check(`${name}: 長い沈黙の後だけを候補にする`, found.length === 1 && Math.abs(found[0] - 4.5) < 0.05, `${found.map((v) => v.toFixed(2)).join(", ")} 秒 (期待 4.50)`);
+      check(`${name}: 読む単位を変えても同じ`, JSON.stringify(find(ch, 777)) === JSON.stringify(found));
     }
-    // ノイズフロアは実際の処理と同じく測って渡す
-    const anP = new Analyzer(SR); anP.push([ch], ch.length);
-    const det = new PauseDetector(SR, anP.result().noiseFloor);
-    for (let i = 0; i < total; i += SR) det.push([ch.subarray(i, Math.min(i+SR, total))], Math.min(SR, total-i));
-    const found = det.result();
-    check("長い沈黙の後だけを候補にする", found.length === 1, `${found.map(v=>v.toFixed(2)).join(", ")} 秒`);
-    check("再開位置がほぼ正しい", found.length === 1 && Math.abs(found[0] - 4.5) < 0.15, `${found[0]?.toFixed(2)} 秒 (期待 4.50)`);
+    check("全編無音でも落ちない", find(new Float32Array(SR), 100).length === 0);
+    check("10サンプルでも落ちない", find(new Float32Array(10), 10).length === 0);
+    const many = new Float32Array(SR * 200);
+    for (let i = 0; i < many.length; i++) many[i] = (i / SR) % 2 < 1.2 ? 0.2 * Math.sin(i / 9) : 0;
+    const picked = find(many, SR);
+    check("候補は60件まで・時刻順", picked.length === 60 && picked.every((v, i) => !i || v > picked[i - 1]), `${picked.length}件`);
   }
 
   console.log("\n[14] チャプター時刻の吸着");
@@ -392,297 +245,32 @@ function makeWav(bits: 16 | 24 | 32, float: boolean, channels: number, seconds =
     check("話者が空なら時刻だけ", text.includes("00:12\n本題です。"), JSON.stringify(text.slice(-20)));
   }
 
-  console.log("\n[16] 2人別マイクの独立ノイズ低減");
+  console.log("\n[17] タイトル・概要欄の依頼文");
   {
-    // 実際の対話に近い形。8秒周期で:
-    //   0-3s 左が話す / 3-3.5s 両方沈黙 / 3.5-6.5s 右が話す / 6.5-8s 両方沈黙
-    // 各マイクには常に環境音が乗っている。
-    const cycle = 8, n = SR * cycle * 3;
-    const leftSpeaks = (t: number) => (t % cycle) < 3;
-    const rightSpeaks = (t: number) => (t % cycle) >= 3.5 && (t % cycle) < 6.5;
-    const make = () => {
-      const l = new Float32Array(n), r = new Float32Array(n);
-      for (let i = 0; i < n; i++) {
-        const t = i / SR;
-        l[i] = (leftSpeaks(t) ? 0.25 * Math.sin(2*Math.PI*300*i/SR) : 0) + (Math.random()-0.5)*0.004;
-        r[i] = (rightSpeaks(t) ? 0.25 * Math.sin(2*Math.PI*440*i/SR) : 0) + (Math.random()-0.5)*0.004;
-      }
-      return [l, r];
-    };
-    // 「左が話していて、右は話し終えて十分に時間が経っている」区間を測る。
-    // リリース(150ms)があるため直後は減衰しない。これは語尾を切らないための挙動。
-    const from = Math.round(SR * 9.5), to = Math.round(SR * 11);
-
-    const linked = make(), independent = make();
-    const an = new Analyzer(SR); an.push(linked, n);
-    const floors = an.channelNoiseFloors();
-    check("チャンネルごとのノイズフロアが取れる",
-      floors.length === 2 && floors.every((f) => f > 0 && f < 0.01),
-      floors.map((f) => f.toExponential(1)).join(", "));
-
-    const beforeIdle = rmsDb(linked[1], from, to);
-    const beforeVoice = rmsDb(linked[0], from, to);
-
-    new NoiseReducer(SR, an.result().noiseFloor, false).process(linked, n);
-    new NoiseReducer(SR, floors, true).process(independent, n);
-
-    const idleLinked = rmsDb(linked[1], from, to), idleIndep = rmsDb(independent[1], from, to);
-    const voiceLinked = rmsDb(linked[0], from, to), voiceIndep = rmsDb(independent[0], from, to);
-
-    check("連動では話していない側の環境音が残る", idleLinked > beforeIdle - 2,
-      `処理前 ${beforeIdle.toFixed(1)}dB → 連動 ${idleLinked.toFixed(1)}dB`);
-    check("独立では話していない側の環境音が下がる", idleIndep < idleLinked - 6,
-      `連動 ${idleLinked.toFixed(1)}dB → 独立 ${idleIndep.toFixed(1)}dB`);
-    check("話している側はどちらでも保たれる",
-      Math.abs(voiceIndep - beforeVoice) < 1 && Math.abs(voiceLinked - beforeVoice) < 1,
-      `処理前 ${beforeVoice.toFixed(1)} / 連動 ${voiceLinked.toFixed(1)} / 独立 ${voiceIndep.toFixed(1)} dB`);
+    const facts = { facts: ["たかやまは18歳で上京した", "「泣いても笑っても最後だ」と話した"], topics: [{ time: "00:00", label: "上京の話" }], summary: "上京の思い出" };
+    const p = buildCopyPrompt({ ...DEFAULT_PROMPT_CONFIG, showName: "ブリッジラジオ", showContext: "テスト番組", bannedWords: "超, 神回", glossary: "ネギ塩" }, facts);
+    for (const word of ["番組名: ブリッジラジオ", "テスト番組", "超 / 神回", "ネギ塩", "18歳で上京", "00:00 上京の話", "上京の思い出"]) check(`依頼文に入る: ${word}`, p.includes(word));
+    check("事実だけを根拠にすると伝える", p.includes("これだけを根拠にする"));
+    check("定型文はAIに任せない", !buildCopyPrompt({ ...DEFAULT_PROMPT_CONFIG, fixedFooter: "お便りはこちら" }, facts).includes("お便り"));
+    check("出演者は設定の話者より優先", buildCopyPrompt({ ...DEFAULT_PROMPT_CONFIG, speakers: "いつもの" }, facts, { cast: "ゲスト山田" }).includes("今回の出演者: ゲスト山田"));
+    const recent = buildCopyPrompt(DEFAULT_PROMPT_CONFIG, facts, { previousTitles: ["#12 前回の話"] });
+    check("過去回のタイトルが入る", recent.includes("#12 前回の話") && recent.includes("根拠にはしない"));
+    check("過去回が無ければ触れない", !p.includes("直近のタイトル"));
+    check("事実が無ければ音声を根拠にする", buildCopyPrompt(DEFAULT_PROMPT_CONFIG, emptyFacts).includes("添付の音声"));
   }
 
-  console.log("\n[17] プロンプト生成");
+  console.log("\n[18] 話題の流れと、確認できない表現");
   {
-    const p = buildPrompt({ ...DEFAULT_PROMPT_CONFIG, showName: "", showContext: "テスト番組", bannedWords: "超, 神回", fixedFooter: "お便りはこちら" });
-    check("背景情報が入る", p.includes("テスト番組"));
-    check("番組名が入る", buildPrompt({ ...DEFAULT_PROMPT_CONFIG, showName: "ブリッジラジオ" }).includes("番組名: ブリッジラジオ"));
-    check("禁止語が入る", p.includes("超 / 神回"));
-    check("定型文が入る", p.includes("お便りはこちら"));
-    check("SNS項目が入る", p.includes('"social"'));
-    const noSocial = buildPrompt({ ...DEFAULT_PROMPT_CONFIG, generateSocial: false });
-    check("SNS無効時は含まれない", !noSocial.includes('"social"'));
-    const withPauses = buildPrompt(DEFAULT_PROMPT_CONFIG, { pauses: [62.4, 185.1], durationSec: 600 });
-    check("切り替わり候補が入る", withPauses.includes("01:02, 03:05"), "01:02, 03:05");
-    check("音声長を伝える", withPauses.includes("10:00"));
-    check("話者名が入る", buildPrompt({ ...DEFAULT_PROMPT_CONFIG, speakers: "たかやま" }).includes("話者: たかやま"));
-    const withPrev = buildPrompt(DEFAULT_PROMPT_CONFIG, { previousTitles: ["#12 前回の話", "#11 その前"] });
-    check("過去回のタイトルが入る", withPrev.includes("#12 前回の話") && withPrev.includes("続きの番号"));
-    check("過去回が無ければ触れない", !buildPrompt(DEFAULT_PROMPT_CONFIG).includes("直近の回のタイトル"));
-  }
-
-  console.log("\n[18] 収録の診断");
-  {
-    const SR = 48000;
-    // 声らしい信号を作る。無音区間にも暗騒音を入れる(実際の収録に合わせる)
-    const speech = (n: number, amp: number) => {
-      const out = new Float32Array(n);
-      let seed = 3;
-      for (let i = 0; i < n; i++) {
-        seed = (seed * 1103515245 + 12345) & 0x7fffffff;
-        const t = i / SR;
-        out[i] = amp * (Math.sin(2 * Math.PI * 190 * t) * 0.7 + (seed / 0x7fffffff - 0.5) * 0.2);
-      }
-      return out;
-    };
-
-    const titles = (f: ReturnType<Diagnostics["result"]>) => f.map((x) => x.title).join(" / ");
-    const n = SR * 4;
-
-    // 良好な収録では何も言わない
-    {
-      const d = new Diagnostics();
-      const ch = speech(n, 0.4);
-      d.push([ch, ch], n);
-      const f = d.result(SR, -20, 0.002, 0.28);
-      check("良好な音源では警告を出さない", f.length === 0, titles(f) || "(なし)");
-    }
-
-    // 位相反転はモノラル化で音が消えるため critical
-    {
-      const d = new Diagnostics();
-      const l = speech(n, 0.4);
-      const r = Float32Array.from(l, (v) => -v);
-      d.push([l, r], n);
-      const f = d.result(SR, -20, 0.002, 0.28);
-      const phase = f.find((x) => x.title.includes("位相"));
-      check("位相反転を検出する", !!phase, titles(f));
-      check("位相反転は critical", phase?.severity === "critical", phase?.severity);
-    }
-
-    // 片チャンネルが録れていない
-    {
-      const d = new Diagnostics();
-      d.push([speech(n, 0.4), new Float32Array(n)], n);
-      const f = d.result(SR, -20, 0.002, 0.28);
-      check("無音チャンネルを検出する", f.some((x) => x.title.includes("チャンネル")), titles(f));
-    }
-
-    // クリッピング
-    {
-      const d = new Diagnostics();
-      const ch = Float32Array.from(speech(n, 1.6), (v) => Math.max(-1, Math.min(1, v)));
-      d.push([ch], n);
-      const f = d.result(SR, -12, 0.002, 0.6);
-      const clip = f.find((x) => x.title.includes("クリッピング"));
-      check("クリッピングを検出する", !!clip, titles(f));
-      check("助言が付く", !!clip?.advice?.includes("レベル"), clip?.advice?.slice(0, 20));
-    }
-
-    // 直流オフセット
-    {
-      const d = new Diagnostics();
-      const ch = Float32Array.from(speech(n, 0.3), (v) => v + 0.05);
-      d.push([ch], n);
-      const f = d.result(SR, -20, 0.002, 0.21);
-      check("直流オフセットを検出する", f.some((x) => x.title.includes("直流")), titles(f));
-    }
-
-    // 録音レベルが低い / 環境音が大きい
-    {
-      const d = new Diagnostics();
-      const ch = speech(n, 0.01);
-      d.push([ch], n);
-      const quiet = d.result(SR, -45, 0.004, 0.007);
-      check("録音レベルの低さを検出する", quiet.some((x) => x.title.includes("レベル")), titles(quiet));
-      check("環境音の大きさを検出する", quiet.some((x) => x.title.includes("環境音")), titles(quiet));
-    }
-
-    // 沈黙が多い回でも環境音の警告を誤って出さない(声の区間の RMS で比較する)
-    {
-      const d = new Diagnostics();
-      const ch = new Float32Array(n);
-      ch.set(speech(n / 4, 0.4)); // 4分の1だけ話している
-      d.push([ch], n);
-      const f = d.result(SR, -22, 0.002, 0.28);
-      check("沈黙が多くても環境音の警告を出さない",
-        !f.some((x) => x.title.includes("環境音")), titles(f) || "(なし)");
-    }
-
-    // 無音を渡しても落ちない
-    check("空の入力で落ちない", new Diagnostics().result(SR, -Infinity, 0, 0).length === 0);
-  }
-
-  console.log("\n[20] 切り抜きの字幕");
-  {
-    const long = "結論から言うと、ジャガイモは全てを壊します。理由は単純で、味が全部それになるからです。";
-    const parts = splitCaption(long);
-    check("長い発言を分ける", parts.length >= 2, parts.join(" / "));
-    check("全文が保たれる", parts.join("") === long);
-    check("短い行はそのまま", splitCaption("短い一言。").length === 1);
-    check("句点が無くても落ちない", splitCaption("句点のない発言").length === 1);
-    check("句読点が無い長文も分ける", splitCaption("あ".repeat(60)).length >= 2);
-    check("行頭に句読点を置かない", parts.every((p) => !"、。".includes(p[0])), parts.join(" / "));
-    check("端切れだけの行を作らない", parts.every((p) => p.length >= 6), parts.map((p) => p.length).join(","));
-
-    // 語の途中で切らない。「〜という/ことです」で切れると読み手がつっかえる
-    const natural = splitCaption("これはつまりネギ塩とジャガイモという組み合わせのことです。");
-    check("助詞や句読点の後ろで切る",
-      natural.every((p, i) => i === natural.length - 1 || /[はがのにをでともへやかねよなさばら、。]$/.test(p)),
-      natural.join(" / "));
-
-    const transcript = [
-      { time: "00:04", speaker: "A", text: "結論から言うと、ジャガイモは全てを壊します。" },
-      { time: "00:09", speaker: "B", text: "いや待ってください。なぜそこでジャガイモなんですか。" },
-      { time: "02:00", speaker: "A", text: "区間の外の発言。" },
-    ];
-    const caps = captionsForRange(transcript, 5, 23);
-    check("区間に重なる発言だけ拾う", caps.length >= 2, `${caps.length}行`);
-    check("区間外は捨てる", !caps.some((c) => c.text.includes("区間の外")));
-    check("時刻の順に並ぶ", caps.every((c, i) => i === 0 || caps[i - 1].atSec <= c.atSec));
-    check("消える時刻が入る", caps.every((c) => c.endSec > c.atSec));
-    check("出しっぱなしにしない", caps.every((c) => c.endSec - c.atSec <= 6.01),
-      caps.map((c) => (c.endSec - c.atSec).toFixed(1)).join(" "));
-    check("書き起こしが無ければ空", captionsForRange(null, 0, 60).length === 0);
-    check("時刻が読めない行は捨てる",
-      captionsForRange([{ time: "??", speaker: "", text: "x" }], 0, 60).length === 0);
-
-    // 次の発言が遠くても、字幕が何十秒も先へずれないこと
-    const drift = captionsForRange(
-      [
-        {
-          time: "00:00",
-          speaker: "A",
-          text: "ここは長いので複数行に分かれます。二文目もそれなりの長さがあります。",
-        },
-        { time: "05:00", speaker: "B", text: "ずっと後の発言。" },
-      ],
-      0,
-      30,
-    );
-    check("次の発言が遠くても字幕がずれない", drift[1].atSec < 5, `2行目 ${drift[1].atSec.toFixed(1)}秒`);
-
-    // --- 実際の発話の上に置き直す ---
-    // 50ms ごとの音量。2.0〜4.0秒と 6.0〜8.0秒だけ声が出ている想定
-    const step = 0.05;
-    const levels = new Float32Array(Math.round(20 / step));
-    const loud = (from: number, to: number) => {
-      for (let i = Math.round(from / step); i < Math.round(to / step); i++) levels[i] = 0.25;
-    };
-    for (let i = 0; i < levels.length; i++) levels[i] = 0.002; // 暗騒音
-    loud(2, 4);
-    loud(6, 8);
-
-    const runs = speechRuns(levels, step);
-    check("声の区間を2つ見つける", runs.length === 2,
-      runs.map((r) => `${r.start.toFixed(2)}-${r.end.toFixed(2)}`).join(" "));
-    check("区間の頭が合っている", Math.abs(runs[0].start - 2) < 0.1 && Math.abs(runs[1].start - 6) < 0.1);
-
-    // AI が 0.7秒ずれた時刻を返してきた場合
-    const snapped = captionsForRange(
-      [
-        { time: "00:02.7", speaker: "A", text: "最初の発言。" },
-        { time: "00:05.4", speaker: "B", text: "次の発言。" },
-      ],
-      0,
-      20,
-      levels,
-      step,
-    );
-    check("ずれた時刻を発話の頭へ寄せる", Math.abs(snapped[0].atSec - 2) < 0.2,
-      `${snapped[0].atSec.toFixed(2)}秒(AIは2.70秒と返した)`);
-    check("2行目も寄せる", Math.abs(snapped[1].atSec - 6) < 0.2,
-      `${snapped[1].atSec.toFixed(2)}秒(AIは5.40秒と返した)`);
-    check("声が止まったら消える", snapped[0].endSec < 4.6,
-      `${snapped[0].endSec.toFixed(2)}秒(声は4.0秒で止まる)`);
-
-    // 声が無いところに字幕を出さない。
-    // AI が 11秒(完全な無音)と返しても、実際に声がある位置へ置き直す
-    const far = captionsForRange(
-      [{ time: "00:11.0", speaker: "A", text: "遠い発言。" }], 0, 20, levels, step);
-    const inSpeechOf = (rs: { start: number; end: number }[], t: number) =>
-      rs.some((r) => t >= r.start - 0.11 && t <= r.end);
-    const inSpeech = (t: number) => inSpeechOf(runs, t);
-    check("無音の位置に字幕を出さない", inSpeech(far[0].atSec),
-      `${far[0].atSec.toFixed(2)}秒(AIは11.00秒と返した)`);
-
-    // ここが今回の本題。AI の時刻が後ろへ行くほどずれても、字幕は溜め込まない。
-    // 声は 1秒ずつ 6回。AI は毎回 +0.6秒ずつ余計にずれた時刻を返してくる
-    const many = new Float32Array(Math.round(20 / step));
-    for (let i = 0; i < many.length; i++) many[i] = 0.002;
-    for (let k = 0; k < 6; k++) {
-      for (let i = Math.round((k * 2 + 1) / step); i < Math.round((k * 2 + 2) / step); i++) many[i] = 0.25;
-    }
-    const manyRuns = speechRuns(many, step);
-    const skewed = captionsForRange(
-      Array.from({ length: 6 }, (_, k) => ({
-        time: `00:${(k * 2 + 1 + k * 0.6).toFixed(1).padStart(4, "0")}`,
-        speaker: "A",
-        text: `${k + 1}番目の発言です。`,
-      })),
-      0,
-      20,
-      many,
-      step,
-    );
-    const offs = skewed.map((c) => {
-      const r = manyRuns.reduce((best, r) =>
-        Math.abs(r.start - c.atSec) < Math.abs(best.start - c.atSec) ? r : best, manyRuns[0]);
-      return Math.abs(c.atSec - r.start);
-    });
-    check("後ろの行ほどずれる、が起きない", Math.max(...offs) < 0.3,
-      `各行のずれ ${offs.map((o) => o.toFixed(2)).join(" ")}秒(AI は最大 3.0秒ずれて返した)`);
-    check("最後の行も声の上に乗る", inSpeechOf(manyRuns, skewed[skewed.length - 1].atSec),
-      `${skewed[skewed.length - 1].atSec.toFixed(2)}秒`);
-
-    // 単語の切れ目で一瞬音量が落ちても、文の途中で字幕を消さないこと
-    const dips = new Float32Array(Math.round(20 / step));
-    for (let i = 0; i < dips.length; i++) dips[i] = 0.002;
-    for (let i = Math.round(2 / step); i < Math.round(8 / step); i++) {
-      // 6秒間しゃべり続けるが、0.15秒の谷が何度も入る
-      const t = i * step;
-      dips[i] = t % 1 < 0.15 ? 0.002 : 0.25;
-    }
-    const kept = captionsForRange(
-      [{ time: "00:02.0", speaker: "A", text: "文の途中で消えないこと。" }], 0, 20, dips, step);
-    check("一瞬の谷では字幕を消さない", kept[0].endSec > 5,
-      `${kept[0].endSec.toFixed(2)}秒まで表示(声は8.0秒まで続く)`);
+    const topics = __testNormalizeTopics([{ time: "05:00", label: "本題" }, { time: "00:08", label: "導入" }, { time: "??", label: "x" }, { time: "99:00", label: "長さの外" }, { time: "05:04", label: "近すぎ" }, { time: "06:00", label: "" }], 600);
+    check("時刻順・読めない行と長さの外を落とす", JSON.stringify(topics) === JSON.stringify([{ time: "00:00", label: "導入" }, { time: "05:00", label: "本題" }]), JSON.stringify(topics));
+    check("配列でなくても落ちない", __testNormalizeTopics("x", 600).length === 0);
+    const evidence = ["たかやまは18歳で上京し、家賃は3万5千円だった", "「泣いても笑っても最後だ」と話した", "Suicaを初めて使った", "動画の再生は1,200回"];
+    check("事実どおりなら何も出ない", unverified(["18歳の上京", "「泣いても笑っても最後だ」。Suicaと1200回の話"], evidence).length === 0, unverified(["18歳の上京", "「泣いても笑っても最後だ」。Suicaと1200回の話"], evidence).join());
+    check("無い数字を拾う", unverified(["25歳の上京"], evidence).join() === "25歳");
+    check("言っていない引用を拾う", unverified(["「東京なんて大嫌いだった」と語る"], evidence).length === 1);
+    check("無い英字の固有名詞を拾う", unverified(["PayPayに驚く"], evidence).join() === "PayPay");
+    check("聴きどころの数え方は拾わない", unverified(["3つの聴きどころ。「上京」の話"], evidence).length === 0);
+    check("根拠が無ければ判定しない", unverified(["25歳"], []).length === 0);
   }
 
   console.log("\n[21] AI に聴かせる音声の速い経路");
@@ -941,486 +529,6 @@ function makeWav(bits: 16 | 24 | 32, float: boolean, channels: number, seconds =
     check("見出しは切り詰める", long.hook.length <= 25, `${long.hook.length}文字`);
   }
 
-  console.log("\n[25] 人ごとの音声を揃えて1本にする");
-  {
-    // 決まった値を決まったブロック長で流す、試験用の読み手
-    const fake = (values: number[], blockFrames: number, channels = 1): BlockReader => ({
-      sampleRate: 100,
-      numChannels: channels,
-      durationSec: values.length / 100,
-      formatLabel: "test",
-      async read(onBlock: BlockHandler) {
-        // 読み手は毎回同じバッファを使い回す。ここでも同じ条件にする
-        const buf = Array.from({ length: channels }, () => new Float32Array(blockFrames));
-        for (let at = 0; at < values.length; at += blockFrames) {
-          const n = Math.min(blockFrames, values.length - at);
-          for (let c = 0; c < channels; c++) {
-            for (let i = 0; i < n; i++) buf[c][i] = values[at + i];
-          }
-          await onBlock(buf, n, (at + n) / values.length);
-        }
-      },
-    });
-
-    const collect = async (reader: BlockReader): Promise<number[]> => {
-      const out: number[] = [];
-      await reader.read((chs, len) => {
-        for (let i = 0; i < len; i++) out.push(chs[0][i]);
-      });
-      return out;
-    };
-
-    const mk = (sources: { values: number[]; block: number; gain: number; ch?: number }[],
-                blockFrames: number, durationSec: number, numChannels = 1) =>
-      new MixedReader(
-        async () => sources.map((s) => ({ reader: fake(s.values, s.block, s.ch ?? 1), gain: s.gain })),
-        { sampleRate: 100, numChannels, durationSec, formatLabel: "mix" },
-        blockFrames,
-      );
-
-    // 基本: 2本を足す
-    const a = [1, 2, 3, 4, 5, 6];
-    const b = [10, 20, 30, 40, 50, 60];
-    const sum = await collect(mk([{ values: a, block: 4, gain: 1 }, { values: b, block: 4, gain: 1 }], 4, 0.06));
-    check("2本を足す", JSON.stringify(sum) === JSON.stringify([11, 22, 33, 44, 55, 66]), sum.join(","));
-
-    // ブロックの区切りが揃っていなくても正しく足せる(WAVとデコーダで長さが違う)
-    const uneven = await collect(
-      mk([{ values: a, block: 5, gain: 1 }, { values: b, block: 2, gain: 1 }], 3, 0.06));
-    check("ブロック長がばらばらでも足せる",
-      JSON.stringify(uneven) === JSON.stringify([11, 22, 33, 44, 55, 66]), uneven.join(","));
-
-    // 倍率が掛かる
-    const gained = await collect(
-      mk([{ values: a, block: 4, gain: 2 }, { values: b, block: 4, gain: 0.5 }], 4, 0.06));
-    check("トラックごとの倍率が掛かる",
-      JSON.stringify(gained) === JSON.stringify([7, 14, 21, 28, 35, 42]), gained.join(","));
-
-    // 片方が短い(途中で退出した)場合、足りない分は無音
-    const short = await collect(
-      mk([{ values: a, block: 4, gain: 1 }, { values: [10, 20], block: 4, gain: 1 }], 4, 0.06));
-    check("短いトラックは無音として扱う",
-      JSON.stringify(short) === JSON.stringify([11, 22, 3, 4, 5, 6]), short.join(","));
-
-    // 読み直せること(解析2回+本番で3回読む)
-    const reusable = mk([{ values: a, block: 4, gain: 1 }, { values: b, block: 4, gain: 1 }], 4, 0.06);
-    const first = await collect(reusable);
-    const second = await collect(reusable);
-    check("何度でも読み直せる", JSON.stringify(first) === JSON.stringify(second), second.join(","));
-
-    // モノラルのトラックはステレオ出力の両チャンネルへ同じだけ入る(真ん中に置く)
-    const stereo = mk([{ values: a, block: 4, gain: 1 }], 4, 0.06, 2);
-    const both: number[][] = [[], []];
-    await stereo.read((chs, len) => {
-      for (let i = 0; i < len; i++) { both[0].push(chs[0][i]); both[1].push(chs[1][i]); }
-    });
-    check("モノラルは左右に同じだけ入る",
-      JSON.stringify(both[0]) === JSON.stringify(both[1]) &&
-      JSON.stringify(both[0]) === JSON.stringify(a), both[0].join(","));
-
-    // --- 揃え方 ---
-    // 中央に合わせる。いちばん大きい人に合わせると全員を持ち上げることになる
-    // -30 / -20 / -25 の平均は -25。そこへ寄せる
-    const g = matchGainsDb([-30, -20, -25]);
-    check("平均の音量に合わせる", Math.abs(g[2]) < 0.01, g.map((v) => v.toFixed(1)).join(" / "));
-    check("小さい人を持ち上げる", Math.abs(g[0] - 5) < 0.01, `${g[0].toFixed(2)}dB`);
-    check("大きい人を下げる", Math.abs(g[1] + 5) < 0.01, `${g[1].toFixed(2)}dB`);
-    check("差が完全に埋まる",
-      Math.abs((-30 + g[0]) - (-20 + g[1])) < 0.01,
-      `${(-30 + g[0]).toFixed(1)} / ${(-20 + g[1]).toFixed(1)}`);
-
-    // 2人のときも真ん中で分け合う。片方だけを大きく動かさない
-    const pair = matchGainsDb([-15, -29]);
-    check("2人なら移動量を分け合う",
-      Math.abs(pair[0] + 7) < 0.01 && Math.abs(pair[1] - 7) < 0.01,
-      pair.map((v) => v.toFixed(1)).join(" / "));
-
-    // 上限。片側基準だと届かない差も、分け合えば埋まる
-    const wide = matchGainsDb([-10, -30]);
-    check("20dB 差でも上限内で埋まる",
-      Math.abs((-10 + wide[0]) - (-30 + wide[1])) < 0.01 &&
-      Math.max(...wide.map(Math.abs)) <= MAX_BOOST_DB,
-      wide.map((v) => v.toFixed(1)).join(" / "));
-
-    // それでも届かないほど極端なら、上限で止める
-    const extreme = matchGainsDb([-70, -10]);
-    check("極端な差は上限で止める",
-      extreme[0] === MAX_BOOST_DB && extreme[1] === -12,
-      extreme.map((v) => v.toFixed(1)).join(" / "));
-
-    // 手動の増減は自動の上に足す
-    // 2本目は自動で -5dB。そこへ手動 +3dB を足して -2dB になる
-    const manual = matchGainsDb([-30, -20, -25], [0, 3, 0]);
-    check("手動の調整を上乗せする", Math.abs(manual[1] + 2) < 0.01, `${manual[1].toFixed(2)}dB`);
-    check("手動を入れても他は変わらない", Math.abs(manual[0] - g[0]) < 0.01);
-
-    // 測れなかったトラック(無音など)は触らない
-    const silent = matchGainsDb([-Infinity, -20]);
-    check("測れないトラックは触らない", silent[0] === 0, `${silent[0]}`);
-
-    // 人ごとのファイルは大半が沈黙なので、「どれだけ喋ったか」で
-    // 測定値が動くと、あまり喋らない人ほど持ち上げられてしまう。
-    // BS.1770 の2段ゲートが効いていることを確かめる
-    const talkLufs = (talkSec: number, gapSec: number) => {
-      const SR = 48000;
-      const m = new LoudnessMeter(SR, 1);
-      const period = talkSec + gapSec;
-      const N = SR * 240;
-      const block = 4800;
-      const buf = new Float32Array(block);
-      for (let at = 0; at < N; at += block) {
-        for (let i = 0; i < block; i++) {
-          const t = (at + i) / SR;
-          const env = 0.5 + 0.5 * Math.abs(Math.sin(t * 4));
-          buf[i] =
-            t % period < talkSec
-              ? 0.3 * env * Math.sin(2 * Math.PI * 150 * t)
-              : 0.0002 * (Math.random() - 0.5);
-        }
-        m.push([buf], block);
-      }
-      return m.integratedLufs();
-    };
-    // 同じ声の大きさで、喋る割合だけを 91% → 10% に変える
-    const ratios = [talkLufs(3, 0.3), talkLufs(3, 3), talkLufs(3, 9), talkLufs(3, 27)];
-    const bias = Math.max(...ratios) - Math.min(...ratios);
-    check("喋る量が違っても同じ音量に測れる", bias < 0.3,
-      `${ratios.map((v) => v.toFixed(2)).join(" / ")} → 差 ${bias.toFixed(2)}dB`);
-
-    check("dB から倍率", Math.abs(dbToGain(6) - 1.9953) < 0.001, dbToGain(6).toFixed(4));
-    check("0dB は等倍", dbToGain(0) === 1);
-  }
-
-  console.log("\n[26] 人ごとの音色を揃える");
-  {
-    // --- 補正量の決め方 ---
-    // 2人なら、真ん中で落ち合う(片方だけが動かない)
-    // 声が十分入っている前提のカーブを組み立てる補助
-    const curve = (db: number[], snr = 20) => ({ db, snrDb: db.map(() => snr) });
-    const two = matchToneDb([
-      curve([0, -2, -4, -6, -8, -10, -12]),
-      curve([-12, -10, -8, -6, -4, -2, 0]),
-    ]);
-    const symmetric = two[0].every((v, i) => Math.abs(v + two[1][i]) < 0.001);
-    check("2人なら補正を分け合う", symmetric,
-      two[0].map((v) => v.toFixed(1)).join(" / "));
-    check("真ん中の帯域は動かさない", Math.abs(two[0][3]) < 0.001, two[0][3].toFixed(2));
-
-    // 上限。これ以上動かすと元の声から離れる
-    const wideTone = matchToneDb([
-      curve([0, 0, 0, 0, 0, 0, 0]),
-      curve([-30, 0, 0, 0, 0, 0, 0]),
-    ]);
-    check("大きすぎる差は上限で止める",
-      Math.abs(wideTone[0][0] + MAX_TONE_DB) < 0.001 &&
-        Math.abs(wideTone[1][0] - MAX_TONE_DB) < 0.001,
-      `${wideTone[0][0].toFixed(1)} / ${wideTone[1][0].toFixed(1)}`);
-
-    // 声が入っていない帯域(静かな間と変わらない)は持ち上げない。
-    // 環境音だけを大きくすることになる
-    const noisy = {
-      db: [0, 0, 0, 0, 0, 0, -20],
-      snrDb: [20, 20, 20, 20, 20, 20, 0.5],
-    };
-    const floor = matchToneDb([noisy, curve([0, 0, 0, 0, 0, 0, 0])]);
-    check("声の入っていない帯域は持ち上げない", floor[0][6] === 0, floor[0][6].toFixed(2));
-    check("同じ帯域を下げるのは構わない", floor[1][6] < -5, floor[1][6].toFixed(2));
-
-    // 1人なら合わせる相手がいない
-    const alone = matchToneDb([curve([0, -3, -6, -9, -12, -15, -18])]);
-    check("1人なら何もしない", alone[0].every((v) => v === 0));
-    check("測れなかった人は触らない",
-      matchToneDb([null, curve([0, 0, 0, 0, 0, 0, 0]), curve([0, 0, 0, 0, 0, 0, 0])])[0]
-        .every((v) => v === 0));
-
-    // ほぼ 0 の帯域はフィルタを作らない(無駄に通さない)
-    // 1帯域だけ動かしたいときは、その周りだけを使う(全帯域は通さない)
-    check("要らない帯域は通さない",
-      toneFilters(48000, 1, [0, 0, 0, 3, 0, 0, 0]).length <= 4,
-      `${toneFilters(48000, 1, [0, 0, 0, 3, 0, 0, 0]).length}段`);
-    check("全部小さければフィルタを作らない",
-      toneFilters(48000, 1, [0.2, 0.1, 0, 0, 0, 0, -0.1]).length === 0);
-
-    // 隣のフィルタの裾が足し込まれるぶんを見込んで解けているか
-    const want = [0, 0, 4, -4, 0, 3, 0];
-    const solved = solveFilterGains(48000, want);
-    const got = BANDS.map((hz) => toneResponseDb(48000, solved, hz));
-    const solveErr = Math.max(...got.map((v, i) => Math.abs(v - want[i])));
-    check("狙った通りの形になる", solveErr < 0.3,
-      `ずれ ${solveErr.toFixed(2)}dB / 指定値 ${solved.map((v) => v.toFixed(1)).join(",")}`);
-    // 素直に指定していたら、どれだけずれていたか
-    const naive = BANDS.map((hz) => toneResponseDb(48000, want, hz));
-    const naiveErr = Math.max(...naive.map((v, i) => Math.abs(v - want[i])));
-    check("解かないとずれる(解く意味がある)", naiveErr > 0.8, `ずれ ${naiveErr.toFixed(2)}dB`);
-
-    // --- 測る → 直す → 測り直す ---
-    // 倍音の重みだけを変えた2人。声の高さは同じで音色だけ違う
-    const TSR = 48000;
-    const F0 = 150; // 48000 の約数なので、1周期を作って繰り返せる
-    // 倍音の減り方(tilt)だけを変えた声。大きいほどこもる。
-    // 12kHz まで倍音を入れて、8kHz の帯域にも中身があるようにする
-    const voice = (tilt: number, seconds = 6): Float32Array => {
-      const period = TSR / F0;
-      const wave = new Float32Array(period);
-      for (let n = 1; n * F0 < TSR * 0.25; n++) {
-        const amp = Math.pow(n, -tilt);
-        for (let i = 0; i < period; i++) {
-          wave[i] += amp * Math.sin((2 * Math.PI * n * i) / period);
-        }
-      }
-      let peak = 0;
-      for (const v of wave) peak = Math.max(peak, Math.abs(v));
-      for (let i = 0; i < period; i++) wave[i] /= peak;
-
-      const out = new Float32Array(TSR * seconds);
-      for (let i = 0; i < out.length; i++) {
-        const t = i / TSR;
-        // 3秒ごとに1秒黙る。声が出ている間だけ測れているかも同時に見る
-        if (t % 3 >= 2) { out[i] = 0.00005 * (Math.random() - 0.5); continue; }
-        out[i] = wave[i % period] * 0.25 * (0.6 + 0.4 * Math.abs(Math.sin(t * 5)));
-      }
-      return out;
-    };
-    // こもった声 / 明るい声
-    const dull = voice(1.4);
-    const bright = voice(0.8);
-
-    const measure = (buf: Float32Array): number[] | null => {
-      const m = new SpectrumMeter(TSR);
-      const block = 4800;
-      for (let at = 0; at < buf.length; at += block) {
-        const n = Math.min(block, buf.length - at);
-        m.push([buf.subarray(at, at + n)], n);
-      }
-      return m.curve();
-    };
-
-    const before = [measure(dull), measure(bright)] as ToneCurve[];
-    check("音色を測れる", before[0] !== null && before[1] !== null);
-    // こもった声のほうが高域が少ない、という当たり前のことが出るか
-    check("こもった声は高域が少ないと出る",
-      before[0].db[6] < before[1].db[6] - 6,
-      `8kHz: ${before[0].db[6].toFixed(1)} / ${before[1].db[6].toFixed(1)}dB`);
-    // 沈黙を挟んでいるので、声の入っている帯域は静かな間よりはっきり上
-    check("声の入っている帯域が分かる", before[0].snrDb[1] > 10,
-      `250Hz の声/静けさ ${before[0].snrDb[1].toFixed(1)}dB`);
-
-    const fixes = matchToneDb(before);
-    const corrected = [dull, bright].map((buf, i) => {
-      const copy = Float32Array.from(buf);
-      const filters = toneFilters(TSR, 1, fixes[i]);
-      const block = 4800;
-      for (let at = 0; at < copy.length; at += block) {
-        const n = Math.min(block, copy.length - at);
-        const view = copy.subarray(at, at + n);
-        for (const f of filters) f.process([view], n);
-      }
-      return copy;
-    });
-    const after = [measure(corrected[0]), measure(corrected[1])] as ToneCurve[];
-
-    const gap = (a: ToneCurve, b: ToneCurve) =>
-      Math.max(...a.db.map((v, i) => Math.abs(v - b.db[i])));
-    const gapBefore = gap(before[0], before[1]);
-    const gapAfter = gap(after[0], after[1]);
-    check("直したあとは音色が近づく", gapAfter < gapBefore * 0.75,
-      `いちばん大きい差 ${gapBefore.toFixed(1)}dB → ${gapAfter.toFixed(1)}dB`);
-
-    // 音量合わせは音色を直す**前**に決めている。音色を直したせいで音量が
-    // 動くなら、そのぶんを差し引かないと2人の音量がずれる。
-    // 差し引く量は測り直さずに見積もっているので、その見積もりが当たるか
-    const lufsOf = (buf: Float32Array) => {
-      const m = new LoudnessMeter(TSR, 1);
-      const block = 4800;
-      for (let at = 0; at < buf.length; at += block) {
-        const n = Math.min(block, buf.length - at);
-        m.push([buf.subarray(at, at + n)], n);
-      }
-      return m.integratedLufs();
-    };
-    const rawMove = [
-      lufsOf(corrected[0]) - lufsOf(dull),
-      lufsOf(corrected[1]) - lufsOf(bright),
-    ];
-    check("音色を直すと音量も動く(見過ごせない量)",
-      Math.max(...rawMove.map(Math.abs)) > 1,
-      rawMove.map((v) => v.toFixed(2)).join(" / "));
-    const predicted = [0, 1].map((i) => toneLevelShiftDb(TSR, before[i], fixes[i]));
-    const predErr = Math.max(...predicted.map((v, i) => Math.abs(v - rawMove[i])));
-    check("動く量を測り直さずに当てられる", predErr < 0.6,
-      `見積もり ${predicted.map((v) => v.toFixed(2)).join(" / ")} / ` +
-      `実際 ${rawMove.map((v) => v.toFixed(2)).join(" / ")} → ずれ ${predErr.toFixed(2)}dB`);
-    // 差し引いたあと、2人の音量差がどれだけ残るか
-    const leftover = Math.abs(
-      (rawMove[0] - predicted[0]) - (rawMove[1] - predicted[1]),
-    );
-    check("差し引けば2人の音量差は残らない", leftover < 0.6, `${leftover.toFixed(2)}dB`);
-
-    // 同じ人を2つ渡したら、直すところが無い
-    const same = matchToneDb([measure(dull), measure(dull)]);
-    check("同じ音色なら何もしない", same[0].every((v) => Math.abs(v) < 0.001));
-
-    // --- 長い回は間引いて測る ---
-    // 全部を通すと 60分で 40秒かかる。等間隔に拾って同じ答えになるか。
-    // 頭だけを見ると、相手が喋っている間ずっと黙っている収録で外すので、
-    // わざと前半と後半で声色が変わる素材で確かめる
-    const SSR = 32000;
-    const twoHalves = (() => {
-      const seconds = 200;
-      const out = new Float32Array(SSR * seconds);
-      const period = SSR / 160;
-      const wave = (tilt: number) => {
-        const w = new Float32Array(period);
-        for (let n = 1; n * 160 < SSR * 0.45; n++) {
-          const amp = Math.pow(n, -tilt);
-          for (let i = 0; i < period; i++) w[i] += amp * Math.sin((2 * Math.PI * n * i) / period);
-        }
-        let pk = 0;
-        for (const v of w) pk = Math.max(pk, Math.abs(v));
-        return w.map((v) => v / pk);
-      };
-      const first = wave(1.5);
-      const second = wave(0.7);
-      for (let i = 0; i < out.length; i++) {
-        const t = i / SSR;
-        if (t % 3 >= 2) { out[i] = 0.00005 * (Math.random() - 0.5); continue; }
-        const w = t < seconds / 2 ? first : second;
-        out[i] = w[i % period] * 0.25;
-      }
-      return out;
-    })();
-    const measureAt = (buf: Float32Array, pretendSec: number) => {
-      const m = new SpectrumMeter(SSR, pretendSec);
-      const block = 4800;
-      for (let at = 0; at < buf.length; at += block) {
-        const n = Math.min(block, buf.length - at);
-        m.push([buf.subarray(at, at + n)], n);
-      }
-      return m.curve() as ToneCurve;
-    };
-    const whole = measureAt(twoHalves, 0); // 全部通す
-    const thinned = measureAt(twoHalves, 900); // 6ブロックに1回だけ
-    const sampleErr = Math.max(...whole.db.map((v, i) => Math.abs(v - thinned.db[i])));
-    check("間引いて測っても答えが変わらない", sampleErr < 0.5,
-      `ずれ ${sampleErr.toFixed(2)}dB`);
-
-    // 低いレートの素材では、上の帯域はそもそも存在しない。
-    // それを -300dB として混ぜると平均が壊れる
-    const lowRate = new SpectrumMeter(16000, 0);
-    const lowBuf = new Float32Array(16000 * 4);
-    for (let i = 0; i < lowBuf.length; i++) {
-      lowBuf[i] = 0.2 * Math.sin((2 * Math.PI * 300 * i) / 16000) * (i % 16000 < 12000 ? 1 : 0.001);
-    }
-    lowRate.push([lowBuf], lowBuf.length);
-    const low = lowRate.curve();
-    check("測れない帯域があっても壊れない",
-      low !== null && low.db.every((v) => Number.isFinite(v) && Math.abs(v) < 60),
-      low ? low.db.map((v) => v.toFixed(0)).join(",") : "null");
-    check("測れない帯域は持ち上げない",
-      low !== null && low.snrDb[6] === 0 && low.db[6] === 0);
-  }
-
-  console.log("\n[32] 声の大きさを揃える(1本にまとまった録音)");
-  {
-    const LSR = 48000;
-    /** 交互に喋る1本の音声。gapDb ぶん B のほうが小さい */
-    const twoVoices = (gapDb: number, seconds = 36) => {
-      const n = LSR * seconds;
-      const out = new Float32Array(n);
-      const quiet = Math.pow(10, -gapDb / 20);
-      for (let i = 0; i < n; i++) {
-        const t = i / LSR;
-        const isB = Math.floor(t / 3) % 2 === 1;
-        const inGap = t % 3 > 2.65;
-        out[i] = inGap
-          ? 0.0003 * (Math.random() - 0.5)
-          : 0.3 * Math.sin(2 * Math.PI * 160 * t) * (isB ? quiet : 1);
-      }
-      return out;
-    };
-    const runLeveler = (buf: Float32Array, floorRms = 0.0002) => {
-      const meter = new SpeechLeveler(LSR);
-      const block = 4800;
-      for (let at = 0; at < buf.length; at += block) {
-        const n = Math.min(block, buf.length - at);
-        meter.push([buf.subarray(at, at + n)], n);
-      }
-      const curve = meter.build(floorRms);
-      const out = Float32Array.from(buf);
-      for (let at = 0; at < out.length; at += block) {
-        const n = Math.min(block, out.length - at);
-        curve.process([out.subarray(at, at + n)], n);
-      }
-      return { out, curve };
-    };
-    const rmsDbOf = (buf: Float32Array, from: number, to: number) => {
-      let s = 0;
-      let n = 0;
-      for (let i = Math.floor(from * LSR); i < Math.floor(to * LSR) && i < buf.length; i++) {
-        s += buf[i] * buf[i];
-        n++;
-      }
-      return 10 * Math.log10(s / Math.max(1, n) + 1e-20);
-    };
-    const speakerGap = (buf: Float32Array) => {
-      const a = [0, 6, 12, 18].map((k) => rmsDbOf(buf, k + 0.4, k + 2.5));
-      const b = [3, 9, 15, 21].map((k) => rmsDbOf(buf, k + 0.4, k + 2.5));
-      const avg = (x: number[]) => x.reduce((p, c) => p + c, 0) / x.length;
-      return avg(a) - avg(b);
-    };
-
-    const src10 = twoVoices(10);
-    const before10 = speakerGap(src10);
-    const { out: after10 } = runLeveler(src10);
-    check("2人の差が縮む", Math.abs(speakerGap(after10)) < 1.5,
-      `${before10.toFixed(1)}dB → ${speakerGap(after10).toFixed(1)}dB`);
-
-    // 上限を超える差でも、できるところまで詰める
-    const src24 = twoVoices(24);
-    const { out: after24 } = runLeveler(src24);
-    check("上限を超えても縮む",
-      Math.abs(speakerGap(after24)) < Math.abs(speakerGap(src24)) / 2,
-      `${speakerGap(src24).toFixed(1)}dB → ${speakerGap(after24).toFixed(1)}dB`);
-
-    // もともと揃っている音を壊さない
-    const flat = twoVoices(0);
-    const { out: afterFlat, curve: flatCurve } = runLeveler(flat);
-    const moved = Math.abs(rmsDbOf(afterFlat, 0.4, 2.5) - rmsDbOf(flat, 0.4, 2.5));
-    check("揃っている音は動かさない", moved < 1.5, `${moved.toFixed(2)}dB`);
-    check("そのときの増減幅も小さい",
-      flatCurve.rangeDb.max - flatCurve.rangeDb.min < 2,
-      `${flatCurve.rangeDb.min.toFixed(1)}〜${flatCurve.rangeDb.max.toFixed(1)}dB`);
-
-    // 沈黙で持ち上げない。環境音だけ大きくなるのがいちばん困る
-    const gapBefore = rmsDbOf(src10, 2.7, 2.95);
-    const gapAfter = rmsDbOf(after10, 2.7, 2.95);
-    check("間の環境音を持ち上げない", gapAfter - gapBefore < 6,
-      `${gapBefore.toFixed(1)} → ${gapAfter.toFixed(1)}dB`);
-
-    // 短い抑揚(笑い声など)は残す。ここを潰すと平板な音になる
-    const withBurst = twoVoices(0);
-    for (let i = Math.floor(1.0 * LSR); i < Math.floor(1.4 * LSR); i++) withBurst[i] *= 3;
-    const { out: burstOut } = runLeveler(withBurst);
-    const burstBefore = rmsDbOf(withBurst, 1.05, 1.35) - rmsDbOf(withBurst, 0.4, 0.9);
-    const burstAfter = rmsDbOf(burstOut, 1.05, 1.35) - rmsDbOf(burstOut, 0.4, 0.9);
-    check("短い抑揚は潰さない", burstAfter > burstBefore - 2,
-      `盛り上がり ${burstBefore.toFixed(1)}dB → ${burstAfter.toFixed(1)}dB`);
-
-    // 曲線が滑らかであること。段差があると「カッ」と鳴る
-    const { curve: c10 } = runLeveler(src10);
-    check("上限を守る",
-      c10.rangeDb.max <= LEVELER_MAX_DB + 0.01 && c10.rangeDb.min >= -LEVELER_MAX_DB - 0.01,
-      `${c10.rangeDb.min.toFixed(1)}〜${c10.rangeDb.max.toFixed(1)}dB`);
-
-    // 声が見つからない素材では何もしない
-    const silence = new Float32Array(LSR * 5);
-    for (let i = 0; i < silence.length; i++) silence[i] = 0.0001 * (Math.random() - 0.5);
-    const { curve: silentCurve } = runLeveler(silence);
-    check("声が無ければ何もしない", silentCurve.isEmpty);
-    const shortBuf = new Float32Array(LSR);
-    check("短すぎても落ちない", runLeveler(shortBuf).curve.isEmpty);
-  }
-
   console.log("\n[31] 次のお題(検索での裏取りと、決めたことの持ち回り)");
   {
     const original = globalThis.fetch;
@@ -1655,11 +763,10 @@ function makeWav(bits: 16 | 24 | 32, float: boolean, channels: number, seconds =
     check("本文を出演者の行と間違えない", withCast(tricky, "") === tricky, withCast(tricky, ""));
 
     // プロンプトにも渡る(AI が二重に書かないように頼む)
-    const prompted = buildPrompt(DEFAULT_PROMPT_CONFIG, { cast: "たかやま、にし" });
-    check("出演者をAIに伝える", prompted.includes("たかやま、にし"));
-    check("AIに二重書きを止めさせる", prompted.includes("出演:") && prompted.includes("書かないこと"));
-    check("出演者が無ければ指示も出さない",
-      !buildPrompt(DEFAULT_PROMPT_CONFIG, {}).includes("出演者の扱い"));
+    const prompted = buildCopyPrompt(DEFAULT_PROMPT_CONFIG, emptyFacts, { cast: "たかやま、にし" });
+    check("AI にも出演者を伝える", prompted.includes("今回の出演者: たかやま、にし"));
+    check("「出演:」の行はアプリが付けるので書かせない", prompted.includes("「出演:」で始まる行は書かない"));
+    check("出演者が無ければ触れない", !buildCopyPrompt(DEFAULT_PROMPT_CONFIG, emptyFacts).includes("出演"));
   }
 
   console.log("\n[27] うまくいかなかったときの案内");
@@ -1939,74 +1046,6 @@ function makeWav(bits: 16 | 24 | 32, float: boolean, channels: number, seconds =
     check("控えのあとに触った回だけ数える", unsavedSince(recs, 250) === 2,
       String(unsavedSince(recs, 250)));
     check("控えのほうが新しければ0件", unsavedSince(recs, 1000) === 0);
-  }
-
-  console.log("\n[37] 書き出した MP3 を読み返す");
-  {
-    // 作ったつもりと入っている物がずれても気づけない場所だった。
-    // 実際、カバーの描画に失敗するとタグが丸ごと落ちる不具合が出ていた
-    const jpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4, 0xff, 0xd9]);
-    const tag = buildId3Tag({
-      title: "ねぎ塩だれを作りすぎた回",
-      showName: "ブリッジラジオ",
-      description: "説明",
-      artwork: { data: jpeg, mime: "image/jpeg" },
-      chapters: [
-        { title: "オープニング", startMs: 0, endMs: 3000 },
-        { title: "本題", startMs: 3000, endMs: 9000 },
-      ],
-      durationMs: 9000,
-    });
-    const got = readId3Summary(tag);
-    check("タグが付いていると分かる", got.tagged);
-    check("題名を読み返せる", got.title === "ねぎ塩だれを作りすぎた回", got.title);
-    check("番組名を読み返せる", got.showName === "ブリッジラジオ", got.showName);
-    check("チャプター数を数えられる", got.chapterCount === 2, String(got.chapterCount));
-    check("カバーの大きさが分かる", got.artworkBytes === jpeg.length,
-      `${got.artworkBytes} / ${jpeg.length}`);
-
-    // 絵が無くても、題名とチャプターは読めること(絵だけ諦める道がある)
-    const noArt = readId3Summary(buildId3Tag({
-      title: "絵なしの回", showName: "R", description: "d",
-      chapters: [{ title: "章", startMs: 0, endMs: 1000 }], durationMs: 1000,
-    }));
-    check("絵が無くても題名は入る", noArt.title === "絵なしの回" && noArt.chapterCount === 1);
-    check("絵が無いことが分かる", noArt.artworkBytes === 0);
-
-    // タグの付いていない生の MP3
-    const bare = readId3Summary(new Uint8Array([0xff, 0xfb, 0x90, 0x00, 0, 0, 0, 0]));
-    check("タグ無しを見分ける", !bare.tagged && bare.title === "");
-    check("短すぎても落ちない", readId3Summary(new Uint8Array([0x49])).tagged === false);
-  }
-
-  console.log("\n[38] 進捗バーの進み方");
-  {
-    // 解析は 2 回読む。3 回目は必要なときだけで、多くの場合は省かれる。
-    // 省かれた回に大きく跳ねないよう、3 回目のぶんは小さく取ってある
-    check("解析の割り当ての合計が 1", Math.abs(ANALYZE_SHARE.reduce((a, b) => a + b, 0) - 1) < 1e-9);
-    check("3回目のぶんは小さい", ANALYZE_SHARE[2] <= 0.15, String(ANALYZE_SHARE[2]));
-
-    const twoPassEnd = overallProgress("analyze", ANALYZE_SHARE[0] + ANALYZE_SHARE[1]);
-    const analyzeEnd = overallProgress("process", 0);
-    const gap = analyzeEnd - twoPassEnd;
-    check("3回目が省かれても跳ねが小さい", gap < 0.03,
-      `${(twoPassEnd * 100).toFixed(1)}% → ${(analyzeEnd * 100).toFixed(1)}%(跳ね ${(gap * 100).toFixed(1)}ポイント)`);
-
-    // 逆戻りしないこと。戻ると「やり直している」ように見える
-    let prev = -1;
-    let monotonic = true;
-    for (const [stage, f] of [
-      ["analyze", 0], ["analyze", 0.45], ["analyze", 0.9], ["analyze", 1],
-      ["process", 0], ["process", 0.5], ["process", 1],
-      ["upload", 0], ["upload", 1], ["generate", 0], ["generate", 1],
-    ] as [ "analyze" | "process" | "upload" | "generate", number][]) {
-      const p = overallProgress(stage, f);
-      if (p < prev) monotonic = false;
-      prev = p;
-    }
-    check("進捗が逆戻りしない", monotonic);
-    check("100%を超えない", overallProgress("generate", 2) <= 1);
-    check("負の値でも 0 未満にならない", overallProgress("analyze", -1) >= 0);
   }
 
   console.log(failures === 0 ? "\n✅ ALL OK\n" : `\n❌ ${failures} 件失敗\n`);

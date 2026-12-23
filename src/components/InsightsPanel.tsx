@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { noteError } from "../lib/errorLog";
 import { suggestTopics, type TopicSuggestions } from "../lib/gemini";
-import { loadPlan, savePlan, type Plan } from "../lib/plan";
+import { clearPlan, loadPlan, planAsText, savePlan, type Plan } from "../lib/plan";
 import {
   buildInsights,
   digestForPrompt,
@@ -89,6 +89,17 @@ export default function InsightsPanel({ settings, onModelChanged }: Props) {
   return (
     <>
       {error && <div className="error">⚠️ {error}</div>}
+      {plan && <div className="card plan-card">
+        <div className="result-head">
+          <h2>📌 次に話すと決めたこと</h2>
+          <div className="head-actions">
+            <CopyButton text={planAsText(plan)} />
+            <button type="button" className="copy-btn" onClick={() => { clearPlan(); setPlan(null); }}>消す</button>
+          </div>
+        </div>
+        <p className="plan-title">{plan.title}</p>
+        {plan.hook && <p className="idea-hook">「{plan.hook}」</p>}
+      </div>}
 
       <div className="card">
         <h2>🗂 これまでに話したこと</h2>

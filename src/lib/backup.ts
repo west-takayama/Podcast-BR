@@ -162,7 +162,6 @@ export async function restoreBackup(backup: Backup): Promise<ImportResult> {
         ...DEFAULT_SETTINGS,
         ...backup.settings,
         prompt: { ...DEFAULT_SETTINGS.prompt, ...backup.settings.prompt },
-        dsp: { ...DEFAULT_SETTINGS.dsp, ...backup.settings.dsp },
         apiKey: local.apiKey,
       };
       saveSettings(merged);

@@ -1,5 +1,5 @@
 import type { TranscriptSegment } from "../gemini";
-import { parseTimestamp } from "../id3";
+import { parseTimestamp } from "../timecode";
 import type { CaptionCue } from "./captionAlignment";
 
 /** Move archived absolute starts into the clip clock. End times remain unverified. */

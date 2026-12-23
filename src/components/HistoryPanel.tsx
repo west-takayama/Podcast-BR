@@ -1,5 +1,5 @@
 import SavedTranscriptImport from "./SavedTranscriptImport";
-import { useEffect, useMemo, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useState } from "react";
 import { hitToClip, searchEpisodes, type Hit } from "../lib/search";
 import {
   listEpisodes,
@@ -21,7 +21,9 @@ import {
   restoreBackup,
   unsavedSince,
 } from "../lib/backup";
-import type { PromptConfig } from "../lib/prompt";
+import type { Settings } from "../lib/settings";
+
+const InsightsPanel = lazy(() => import("./InsightsPanel"));
 
 interface Props {
   active?: boolean;
@@ -29,15 +31,9 @@ interface Props {
   onEditMeta: (id: string, patch: Partial<EpisodeRecord["meta"]>) => void;
   /** 過去回の出演者をあとから足す・直す。 */
   onCastEdit: (id: string, cast: string) => void;
-  showName: string;
-  accentColor: string;
   /** 控えから設定を戻したときに、動いているアプリへ反映するため。 */
   onSettingsRestored: () => void;
-  /** 過去回をショート編集する際の番組設定。 */
-  promptConfig: PromptConfig;
-  apiKey: string;
-  model: string;
-  captionModel?: string;
+  settings: Settings;
   onModelChanged: (model: string) => void;
 }
 
@@ -62,12 +58,7 @@ export default function HistoryPanel({
   onEditMeta,
   onCastEdit,
   onSettingsRestored,
-  showName,
-  accentColor,
-  promptConfig,
-  apiKey,
-  model,
-  captionModel,
+  settings,
   onModelChanged,
 }: Props) {
   const [records, setRecords] = useState<EpisodeRecord[] | null>(null);
@@ -90,9 +81,9 @@ export default function HistoryPanel({
 
   const refresh = () => listEpisodes().then(setRecords);
 
-  useEffect(() => {
-    refresh();
-  }, []);
+  // 作成画面で増えた回を、戻ってきたときに反映する
+  useEffect(() => { if (active) void refresh(); }, [active]);
+  const [topics, setTopics] = useState(false);
 
   const openAudio = records?.find(record => record.id === openId)?.audio;
   useEffect(() => {
@@ -209,6 +200,8 @@ export default function HistoryPanel({
     }, 50);
   };
 
+  const patch = (id: string, change: (row: EpisodeRecord) => Partial<EpisodeRecord>) =>
+    setRecords((prev) => prev?.map((row) => (row.id === id ? { ...row, ...change(row) } : row)) ?? prev);
   const pendingBackup = unsavedSince(records, backedUpAt);
   const audioBytes = totalAudioBytes(records);
   const withAudio = records.filter((r) => r.audio).length;
@@ -352,6 +345,11 @@ export default function HistoryPanel({
         )}
       </div>
 
+      <details className="card fold" onToggle={(event) => { if (event.currentTarget.open) setTopics(true); }}>
+        <summary>次の回のお題を考える</summary>
+        {topics && <Suspense fallback={<p className="muted">読み込み中…</p>}><InsightsPanel settings={settings} onModelChanged={onModelChanged} /></Suspense>}
+      </details>
+
       {records.map((r) => {
         const isOpen = openId === r.id;
         // 検索から開いた場面は、その回の切り抜き候補の先頭に置く
@@ -401,47 +399,15 @@ export default function HistoryPanel({
 
             {isOpen && (
               <ResultView
+                episode={r}
                 meta={meta}
-                musicActive={active}
-                chosenTitle={r.chosenTitle}
-                onChooseTitle={(title) => {
-                  onChooseTitle(r.id, title);
-                  setRecords((prev) =>
-                    prev?.map((x) => (x.id === r.id ? { ...x, chosenTitle: title } : x)) ?? prev,
-                  );
-                }}
-                audioUrl={openAudioUrl?.blob === r.audio ? openAudioUrl?.url : undefined}
-                shortsSource={r.audio}
-                shortsEpisodeId={r.id}
-                shortsSourceRevision={r.sourceRevision}
-                shortsTranscriptRevision={r.transcriptRevision}
-                shortsUploaded={r.uploaded}
-                shortsDuration={r.durationSec}
-                fileName={r.originalAudio ? r.fileName : r.fileName.replace(/\.[a-z0-9]+$/i, ".mp3")}
-                originalAudio={r.originalAudio}
-                showName={showName}
-                accentColor={accentColor}
-                promptConfig={promptConfig}
-                apiKey={apiKey}
-                model={model}
-                captionModel={captionModel}
+                active={active}
+                settings={settings}
                 onModelChanged={onModelChanged}
-                transcript={r.transcript}
-                onEdit={(patch) => {
-                  onEditMeta(r.id, patch);
-                  setRecords((prev) =>
-                    prev?.map((x) => (x.id === r.id ? { ...x, meta: { ...x.meta, ...patch } } : x)) ??
-                    prev,
-                  );
-                }}
-                cast={r.cast ?? ""}
-                onCastChange={(next) => {
-                  onCastEdit(r.id, next.trim());
-                  setRecords((prev) =>
-                    prev?.map((x) => (x.id === r.id ? { ...x, cast: next.trim() || undefined } : x)) ??
-                    prev,
-                  );
-                }}
+                audioUrl={openAudioUrl?.blob === r.audio ? openAudioUrl?.url : undefined}
+                onChooseTitle={(title) => { onChooseTitle(r.id, title); patch(r.id, () => ({ chosenTitle: title })); }}
+                onEdit={(change) => { onEditMeta(r.id, change); patch(r.id, (row) => ({ meta: { ...row.meta, ...change } })); }}
+                onCastChange={(next) => { onCastEdit(r.id, next.trim()); patch(r.id, () => ({ cast: next.trim() || undefined })); }}
               />
             )}
           </div>

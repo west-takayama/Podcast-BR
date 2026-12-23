@@ -2,7 +2,6 @@
 // 保存先は端末内のみで、送信先は Google の Gemini API に限られる。
 
 import { DEFAULT_PROMPT_CONFIG, type PromptConfig } from "./prompt";
-import type { DspOptions } from "./audio/dsp";
 
 const KEY = "podcast-br-settings";
 
@@ -11,11 +10,7 @@ export interface Settings {
   model: string;
   captionModel?: string;
   prompt: PromptConfig;
-  dsp: DspOptions;
-  /** 配信用MP3をモノラルで書き出すか。トーク番組はモノラルが標準で、処理も約1.7倍速い。 */
-  mono: boolean;
-  bitrate: number;
-  /** 告知画像のアクセント色。番組の見た目を揃えるために保存する。 */
+  /** ショート動画の差し色。番組の見た目を揃えるために保存する。 */
   accentColor: string;
   /**
    * 前回入力した出演者。次の回の初期値にするためだけに持つ。
@@ -33,15 +28,6 @@ export const DEFAULT_SETTINGS: Settings = {
   apiKey: "",
   model: "gemini-3.5-flash",
   prompt: DEFAULT_PROMPT_CONFIG,
-  dsp: {
-    highPass: true,
-    noiseReduction: true,
-    trimSilence: false,
-    perChannelNoise: false,
-    levelSpeech: true,
-  },
-  mono: true,
-  bitrate: 96,
   accentColor: "#ffd400",
   lastCast: "",
 };
@@ -60,7 +46,6 @@ export function loadSettings(): Settings {
         ...(parsed.showContext ? { showContext: parsed.showContext } : {}),
         ...parsed.prompt,
       },
-      dsp: { ...DEFAULT_SETTINGS.dsp, ...parsed.dsp },
     };
   } catch {
     return DEFAULT_SETTINGS;

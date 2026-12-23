@@ -1,5 +1,5 @@
 import type { TranscriptSegment } from "./gemini";
-import { parseTimestamp } from "./id3";
+import { parseTimestamp } from "./timecode";
 
 const driveFiles = "https://www.googleapis.com/drive/v3/files";
 const maxBytes = 2 * 1024 * 1024;

@@ -1,6 +1,6 @@
 import type { ShortResolution } from "../../lib/video/profiles";
 import type { ShortParent } from "../video/feature";
-import { parseTimestamp } from "../../lib/id3";
+import { parseTimestamp } from "../../lib/timecode";
 import type { CaptionCue } from "../../lib/video/captionAlignment";
 import type { Speaker } from "../../lib/video/speakers";
 

@@ -1,5 +1,5 @@
 import type { TranscriptSegment } from "../../lib/gemini";
-import { parseTimestamp } from "../../lib/id3";
+import { parseTimestamp } from "../../lib/timecode";
 
 export const musicFields = {
   concept: "楽曲コンセプト",

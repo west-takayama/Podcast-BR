@@ -13,7 +13,6 @@ interface Props {
   transcriptRevision?: string;
   transcript?: TranscriptSegment[] | null;
   uploaded?: UploadedAudio | null;
-  background?: ImageBitmap | null;
   originalAudio: boolean;
   fileName: string;
   settings: Settings;
@@ -22,7 +21,7 @@ interface Props {
 }
 
 /** Mount the common editor using an episode's local media and saved candidates. */
-export default function ClipStudio({ source, durationSec, episodeId, sourceRevision, transcriptRevision, fileName, clips, originalAudio, settings, onModelChanged, transcript, uploaded, background, onClipsFound }: Props) {
+export default function ClipStudio({ source, durationSec, episodeId, sourceRevision, transcriptRevision, fileName, clips, originalAudio, settings, onModelChanged, transcript, uploaded, onClipsFound }: Props) {
   const [picked, setPicked] = useState<File>();
   const media = picked ?? source;
   const [ready, setReady] = useState<{ media: Blob; file: File; durationSec: number; hasVideo: boolean; openedId: string }>();
@@ -59,7 +58,7 @@ export default function ClipStudio({ source, durationSec, episodeId, sourceRevis
       previousTitles={[]}
       onModelChanged={onModelChanged}
       existing={{ ...ready, featureEpisodeId: episodeId, episodeId: picked ? undefined : episodeId, sourceRevision: picked ? undefined : sourceRevision, clips,
-        transcript: picked ? undefined : transcript, uploaded: picked ? undefined : uploaded, background, onClipsFound }}
+        transcript: picked ? undefined : transcript, uploaded: picked ? undefined : uploaded, onClipsFound }}
     />;
   }
 
