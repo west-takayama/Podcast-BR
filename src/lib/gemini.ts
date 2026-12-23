@@ -206,9 +206,21 @@ export interface UploadedAudio {
   bytes: number;
 }
 
+/** 送信がこの時間まったく進まなければ、切れたものとして止める。 */
+const UPLOAD_STALL_MS = 90_000;
+
+/** 返事を待つ上限。長い音声ほど読むのに時間がかかるので、30秒ぶんにつき1秒足す(60分で4分)。 */
+export function answerTimeoutMs(audioBytes = 0): number {
+  const seconds = Math.max(0, audioBytes) / 4000; // AI 用の音声は 32kbps
+  return Math.min(300_000, 120_000 + Math.round(seconds / 30) * 1000);
+}
+
 /**
  * fetch はアップロードの進捗を取れないため、送信は XHR を使う。
  * モバイル回線では送信が体感時間の大半を占めるので、ここだけは実測が要る。
+ *
+ * 期限は合計時間ではなく「進まなくなってから」で測る。合計で切ると、
+ * 上りの細い回線では長い回が必ず途中で止まり、押し直しても同じになる。
  */
 function xhrUpload(
   url: string,
@@ -220,32 +232,32 @@ function xhrUpload(
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open("POST", url);
-    xhr.timeout = 90_000;
     xhr.setRequestHeader("Content-Type", mimeType);
+    let stalled = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const alive = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => { stalled = true; xhr.abort(); }, UPLOAD_STALL_MS);
+    };
+    const abort = () => xhr.abort();
+    alive();
+    signal?.addEventListener("abort", abort, { once: true });
     xhr.upload.onprogress = (e) => {
+      alive();
       if (e.lengthComputable && onProgress) onProgress(e.loaded / e.total);
     };
     xhr.onload = () => resolve({ status: xhr.status, text: xhr.responseText });
-    xhr.onerror = () =>
-      reject(
-        new Error(
-          "Gemini APIに接続できませんでした。通信環境を確認して再試行してください。準備済みの音声は保持しています。",
-        ),
-      );
-    xhr.ontimeout = () => reject(new Error("アップロードがタイムアウトしました"));
-    if (signal) {
-      if (signal.aborted) {
-        xhr.abort();
-        reject(new DOMException("Aborted", "AbortError"));
-        return;
-      }
-      const abort = () => xhr.abort();
-      signal.addEventListener("abort", abort, { once: true });
-      xhr.onloadend = () => signal.removeEventListener("abort", abort);
-      xhr.onabort = () => reject(new DOMException("Aborted", "AbortError"));
-    }
+    xhr.onerror = () => reject(new UploadDisconnected());
+    xhr.onabort = () => reject(stalled
+      ? new DOMException("音声の送信が途中で止まりました。通信環境を確認して再試行してください。準備済みの音声は保持しています。", "TimeoutError")
+      : new DOMException("Aborted", "AbortError"));
+    xhr.onloadend = () => { clearTimeout(timer); signal?.removeEventListener("abort", abort); };
     xhr.send(body);
   });
+}
+
+class UploadDisconnected extends Error {
+  constructor() { super("Gemini APIに接続できませんでした。通信環境を確認して再試行してください。準備済みの音声は保持しています。"); }
 }
 
 interface UploadedFile {
@@ -281,7 +293,13 @@ async function uploadFile(
       mimeType,
     ), signal);
 
-  let { status, text } = await send();
+  // 移動中は回線が一瞬切れる。送信は無料なので、一度だけ自動で送り直す
+  let { status, text } = await send().catch(async (error) => {
+    if (!(error instanceof UploadDisconnected)) throw error;
+    onStatus?.("通信が切れました。3秒待って送信し直します…");
+    await measureStage("retry-wait", () => sleep(3000, signal));
+    return send();
+  });
   // 送信も混雑で弾かれることがある。数十MB を捨てずに待って投げ直す
   for (let i = 0; i < RETRY_WAIT_MS.length && TRANSIENT_STATUS.includes(status); i++) {
     const sec = Math.round(RETRY_WAIT_MS[i] / 1000);
@@ -601,7 +619,7 @@ ${onEpisode ? `clips を先に返す。続けて、短い候補だけでなく**
     onStatus,
     onModelChanged,
     signal,
-    "analysis", { episodeId, hasAudio: true },
+    "analysis", { episodeId, hasAudio: true, timeoutMs: answerTimeoutMs(source!.bytes) },
   );
   if (!res.ok) throwForStatus(res.status, await res.text(), "切り抜きの抽出", apiKey);
 
@@ -666,7 +684,7 @@ export async function generateEpisodeCopy(opts: {
     const res = await callWithModelFallback(apiKey, model, {
       contents: [{ parts }],
       generationConfig: { response_mime_type: "application/json", temperature: 0.6 },
-    }, () => {}, onModelChanged, signal, "spotify", { episodeId: opts.episodeId, hasAudio: !grounded });
+    }, () => {}, onModelChanged, signal, "spotify", { episodeId: opts.episodeId, hasAudio: !grounded, ...(!grounded ? { timeoutMs: answerTimeoutMs(audio!.bytes) } : {}) });
     if (!res.ok) throwForStatus(res.status, await res.text(), "タイトル・概要欄の生成", apiKey);
     return validateGeminiResponse(res, async () => {
       const answer = answerFrom(await res.json(), "タイトル・概要欄");
@@ -749,7 +767,7 @@ export async function generateDirectedCopy(opts: {
       bannedWords: config.bannedWords })}` },
     ] }],
     generationConfig: { response_mime_type: "application/json", temperature: 0.5 },
-  }, () => {}, undefined, signal, "spotify", { episodeId, hasAudio: true });
+  }, () => {}, undefined, signal, "spotify", { episodeId, hasAudio: true, timeoutMs: answerTimeoutMs(audio.bytes) });
   if (!res.ok) throwForStatus(res.status, await res.text(), "指定文章の生成", apiKey);
   return validateGeminiResponse(res, async () => {
     const answer = answerFrom(await res.json(), "指定文章");
@@ -965,7 +983,7 @@ async function callWithModelFallback(
   onModelChanged: ((model: string) => void) | undefined,
   signal: AbortSignal | undefined,
   purpose: GeminiPurpose,
-  budget: { episodeId?: string; hasAudio?: boolean; usesTools?: boolean; operationId?: string } = {},
+  budget: { episodeId?: string; hasAudio?: boolean; usesTools?: boolean; operationId?: string; timeoutMs?: number } = {},
 ): Promise<Response> {
   if (!apiKey.trim() || !model.trim()) throw new Error("GeminiのAPIキーとモデルを確認してください。");
   const operationId = budget.operationId ?? crypto.randomUUID();
@@ -1261,7 +1279,7 @@ export async function generateTranscript(opts: TranscriptOptions): Promise<Trans
     onStatus,
     onModelChanged,
     signal,
-    "transcript", { episodeId: opts.episodeId, hasAudio: true },
+    "transcript", { episodeId: opts.episodeId, hasAudio: true, timeoutMs: answerTimeoutMs(audio.bytes) },
   );
 
   if (!res.ok) throwForStatus(res.status, await res.text(), "書き起こし", apiKey);

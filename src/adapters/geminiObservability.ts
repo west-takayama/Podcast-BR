@@ -21,6 +21,8 @@ type RequestUsage = {
   usesTools?: boolean;
   episodeId?: string;
   operationId?: string;
+  /** 返事を待つ上限。省略時は2分。 */
+  timeoutMs?: number;
 };
 const cleanModel = (model?: string) => model === undefined ? undefined : (/^gemini-\d[\w.-]{0,63}$/.test(model) ? model : "other");
 const cleanEpisode = (id?: string) => id && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id) ? id : undefined;
@@ -149,7 +151,7 @@ async function requestFingerprint(context: RequestUsage, body: BodyInit | null |
 }
 
 export const geminiFetch = (context: RequestUsage, url: string, init?: RequestInit) =>
-  withDeadline(init?.signal ?? undefined, 120_000, async signal => {
+  withDeadline(init?.signal ?? undefined, context.timeoutMs ?? 120_000, async signal => {
     const fingerprint = await requestFingerprint(context, init?.body);
     return observeGeminiRequest(context, () => fetch(url, { ...init, signal }), signal, fingerprint);
   });

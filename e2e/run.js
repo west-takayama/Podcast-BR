@@ -38,8 +38,15 @@ const SERVED = [
   "music-studio",
   "saved-transcript",
   "connect-drive",          // CONNECT の一巡(制作指示つき)
+  "connect-drive-v3",       // 同じ一巡を、以前の形式の指示で
+  "connect-drive-legacy",
   "connect-drive-settings",
 ];
+/** 同じ台本を、条件を変えて回すもの */
+const VARIANTS = {
+  "connect-drive-v3": ["connect-drive", { CONNECT_DIRECTION: "0", CONNECT_V3: "1" }],
+  "connect-drive-legacy": ["connect-drive", { CONNECT_DIRECTION: "0", CONNECT_LONG: "1" }],
+};
 /** 速さを測るもの。ほかと同時に走らせない */
 const ALONE = ["load"];
 const ALL = [...BUILT, ...SERVED, ...ALONE];
@@ -71,9 +78,9 @@ async function ready(url) {
 }
 
 function runOne(name) {
-  const started = Date.now();
+  const started = Date.now(), [file, extra] = VARIANTS[name] ?? [name, {}];
   return new Promise(resolve => {
-    const child = spawn("node", [`${name}.js`, name === "posting-delivery" ? DEV : PORT], { cwd: HERE, env });
+    const child = spawn("node", [`${file}.js`, name === "posting-delivery" ? DEV : PORT], { cwd: HERE, env: { ...env, ...extra } });
     let out = "";
     for (const stream of [child.stdout, child.stderr]) stream.on("data", data => { out += data; });
     const timer = setTimeout(() => { out += "\n4分で終わらなかったので止めました"; child.kill("SIGKILL"); }, 240_000);
