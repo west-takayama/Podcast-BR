@@ -131,6 +131,32 @@ export class World {
     return handled;
   }
 
+  /** STUDIO(ブラウザ)からの Drive 通信。drive.file で行う読み書きだけに応える。 */
+  browser(method: string, address: string, headers: Record<string, string>, body: Buffer): { status: number; headers?: Record<string, string>; body?: string | Buffer } {
+    const url = new URL(address), json = (value: unknown) => ({ status: 200, headers: { "content-type": "application/json" }, body: JSON.stringify(value) });
+    if (url.pathname.endsWith("/files/generateIds")) return json({ ids: Array.from({ length: Number(url.searchParams.get("count")) }, () => `file-${String(++this.serial).padStart(24, "0")}`) });
+    if (url.searchParams.get("uploadType") === "multipart") {
+      const parts = body.toString().split(/\r\n\r\n/), meta = JSON.parse(parts[1].split("\r\n--")[0]);
+      return json({ id: this.put(meta.parents[0], meta.name, meta.mimeType, parts[2].split("\r\n--")[0]) });
+    }
+    if (url.searchParams.get("uploadType") === "resumable" && method === "POST") {
+      const meta = JSON.parse(body.toString());
+      this.uploads.set(meta.id, meta);
+      return { status: 200, headers: { location: `https://www.googleapis.com/upload/drive/v3/files?upload_id=${meta.id}` } };
+    }
+    if (method === "PUT") {
+      const meta = this.uploads.get(url.searchParams.get("upload_id")!);
+      this.put(meta.parents[0], meta.name, meta.mimeType, body, { id: meta.id, width: this.uploadSize[0], height: this.uploadSize[1] });
+      return json({ id: meta.id });
+    }
+    const id = decodeURIComponent(url.pathname.split("/").pop()!);
+    if (url.searchParams.get("alt") === "media") return this.files.has(id) ? { status: 200, body: this.files.get(id)!.data } : { status: 404 };
+    return json({ id, mimeType: "application/vnd.google-apps.folder", capabilities: { canAddChildren: true } });
+  }
+  uploads = new Map<string, any>();
+  /** Drive が画像から読み取る寸法の代わり。 */
+  uploadSize = [0, 0];
+
   private fetch(url: string, options: any) {
     this.alive();
     const method = String(options.method).toUpperCase(), fault = this.fault(method, url);

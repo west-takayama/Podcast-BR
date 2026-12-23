@@ -23,7 +23,7 @@ function shorts(ports: Ports, config: Config, out: Intake) {
   const folder: DriveFacts[] = files;
   const manifests: Record<string, unknown> = {};
   for (const file of files) if (isStudioDeliveryName(file.name) && file.name.endsWith(".json")) {
-    try { manifests[file.id] = JSON.parse(ports.drive.text(file.id)); } catch { manifests[file.id] = undefined; }
+    try { manifests[file.id] = JSON.parse(ports.drive.text(file.id, file.sha256)); } catch { manifests[file.id] = undefined; }
   }
   // ここでのハッシュは Drive が計算した値。送る直前に実ファイルから計算し直す。
   const result = reviewFolder({ folderId: config.postingFolder, folder, manifests, hashes: Object.fromEntries(files.map(file => [file.id, file.sha256])) });
@@ -49,7 +49,7 @@ function posts(ports: Ports, folderId: string, out: Intake) {
   for (const file of files.filter(entry => entry.name.endsWith(".post.json"))) {
     try {
       let raw: unknown;
-      try { raw = JSON.parse(ports.drive.text(file.id)); } catch { throw new Error("投稿指示JSONを読めません。"); }
+      try { raw = JSON.parse(ports.drive.text(file.id, file.sha256)); } catch { throw new Error("投稿指示JSONを読めません。"); }
       const post = parsePost(raw);
       let media: Media | null = null;
       if (post.media) {

@@ -100,6 +100,6 @@ export function inspect(job: Job, route: Route | undefined): string[] {
   if (review.rights !== "confirmed") problems.push("第三者の権利が未確認です。");
   if (review.ai === null) problems.push("生成AI表示の要否が未確認です。");
   else if (review.ai === "caption" && !/AI/i.test(body)) problems.push("本文にAI利用の明示がありません。");
-  else if (review.ai === "platform" && route !== "youtube" && route !== "manual") problems.push("この経路では媒体の生成AI表示を付けられません。手動投稿にするか、本文で明示してください。");
+  else if (review.ai === "platform" && route && route !== "youtube" && route !== "manual") problems.push("この経路では媒体の生成AI表示を付けられません。手動投稿にするか、本文で明示してください。");
   return problems;
 }

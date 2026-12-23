@@ -176,3 +176,10 @@ export function parseStatus(value: unknown): EngineStatus {
 }
 /** これより古い状態は、エンジンが止まっている疑いがある。 */
 export const STATUS_STALE_MS = 60 * 60_000;
+
+/** STUDIO が端末に残す、状態の控え。 */
+export type EngineCache = { env: Env; generatedAt: string; commands: string; jobs: { network: Network; sha256: string | null; state: JobState; at: string }[] };
+/** エンジンが同じ動画・画像を持っていれば、STUDIO からの手渡しを止める。模擬の記録は数えない。 */
+export function engineHolds(cache: EngineCache | undefined, network: Network, sha256: string) {
+  return cache?.env === "live" && cache.jobs.some(job => job.network === network && job.sha256 === sha256 && isActive(job.state));
+}

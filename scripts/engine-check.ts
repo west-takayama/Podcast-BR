@@ -2,7 +2,7 @@
 //   node scripts/build-engine.mjs && npx tsx scripts/engine-check.ts
 import { World, sha, type Fault } from "./engine-world";
 import { xLength, threadsLength, composeCopy, postText } from "../engine/core/checks";
-import { parseCommand, parsePost, parseStatus } from "../src/modules/publisher/engineContract";
+import { engineHolds, parseCommand, parsePost, parseStatus } from "../src/modules/publisher/engineContract";
 import { validate } from "../src/modules/analytics/model";
 
 let failures = 0, passed = 0;
@@ -263,6 +263,30 @@ section("素材・台帳・操作の保護");
   world.props.set("ALERTS", "on"); world.tick(); const count = world.mails.length; world.tick(); world.tick();
   check("同じ内容のお知らせを繰り返さない", world.mails.length === count);
   check("緊急停止は定期実行も外す", (() => { world.run("startSchedule"); const on = world.triggers.length; world.run("emergencyStop"); world.tick(); return on === 1 && world.triggers.length === 0 && !!world.status.paused; })());
+}
+
+section("長く使っても重くならない");
+{
+  const world = new World();
+  world.props.set("POSTING_FOLDER", SHORTS);
+  for (let i = 0; i < 100; i++) world.delivery(`S${i}`, SHORTS);
+  for (let i = 0; i < 40; i++) world.post(`C-${i}`, { number: i });
+  world.tick();
+  const before = world.requests.length;
+  world.tick();
+  const each = world.requests.length - before;
+  check("納品100本と漫画40本が溜まっていても、1回の通信は30回以内", each <= 30, `${each}回 → 1日${each * 144}回(無料枠2万回)`);
+  world.files.get(world.id("CACHE"))!.data = Buffer.from("壊れた控え"); world.tick();
+  check("控えが壊れても読み直して続ける", !world.lastError && world.status.jobs.length > 300);
+  world.until(new Date(world.now + 8 * 86_400_000).toISOString(), 720);
+  check("台帳の控えは7日分で頭打ち", [...world.files.values()].filter(file => file.name.startsWith("控え-")).length === 7);
+}
+
+section("STUDIO との二重投稿防止");
+{
+  const cache = (env: "sim" | "live", state: "ready" | "failed" | "published") => ({ env, generatedAt: "", commands: "c", jobs: [{ network: "instagram" as const, sha256: "a", state, at: "" }] });
+  check("本番のエンジンが持つ素材は、STUDIOから手渡せない", engineHolds(cache("live", "ready"), "instagram", "a") && engineHolds(cache("live", "published"), "instagram", "a"));
+  check("別の投稿先・失敗済み・模擬の記録では止めない", !engineHolds(cache("live", "ready"), "tiktok", "a") && !engineHolds(cache("live", "failed"), "instagram", "a") && !engineHolds(cache("sim", "ready"), "instagram", "a"));
 }
 
 section("文面と形式");

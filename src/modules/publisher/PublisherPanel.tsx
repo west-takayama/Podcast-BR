@@ -17,6 +17,9 @@ import {
   proposal, quota, reconcile, fromJst, localDate, visibilityOptions, type Visibility, type Candidate, type Delivery, type Destination, type Draft, type PublisherState, type Status,
 } from "./model";
 import { publisherTransaction } from "./store";
+import { cachedEngine, claimOutside } from "./engineClient";
+import { engineHolds } from "./engineContract";
+import EnginePanel from "./EnginePanel";
 
 const labels: Record<Status, string> = {
   candidate: "投稿候補", review: "承認待ち", approved: "承認済み", sending: "予約処理中・引き渡し準備済み",
@@ -138,6 +141,7 @@ export default function PublisherPanel() {
     if (parent && planned) canHandoffShort(parent, await getFeature(parent.episodeId), fromJst(planned.at), Date.now());
     const { blob, digest } = await openVideo(draft.candidate, signal);
     const feature = parent && await getFeature(parent.episodeId);
+    if (engineHolds(cachedEngine(), network, digest)) throw new Error("この動画はクラウド投稿エンジンに登録済みです。二重投稿を防ぐため、手渡しを止めました。");
     signal.throwIfAborted();
     const item = await publisherTransaction(true, data => {
       if (JSON.stringify(data.drafts[current]) !== JSON.stringify(draft)) throw new Error("候補が変更されました。内容を確認し直してください。");
@@ -148,12 +152,16 @@ export default function PublisherPanel() {
     setHandoff(item);
     handoffVideo.current = blob;
     await refresh();
+    if (await claimOutside(network, digest, item.copy.at, drive.connection!.token, signal) === "failed") {
+      setMessage("クラウド投稿エンジンへ手渡しを知らせられませんでした。同じ動画を「投稿用に納品」しないでください。");
+    }
   });
   const warnings = planQuotaWarnings(state, selected);
   const linkedSelection = selected.length > 0 && selected.every(key => state.drafts[key]?.candidate.parent);
   const selectedForReview = selected.length > 0 && selected.every(key => state.drafts[key]?.state === "review");
 
   return <div className="publisher">
+    <EnginePanel />
     <section className="card">
       <h2>投稿管理</h2>
       <p>承認した版を確認し、動画と文面をMetricool Plannerへ手動で渡します。日付・時刻は日本時間です。</p>

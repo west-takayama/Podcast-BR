@@ -82,7 +82,8 @@ export type Ports = {
   drive: {
     list: (folderId: string) => DriveFile[];
     get: (id: string) => DriveFile | null;
-    text: (id: string) => string;
+    /** sha256 が分かっていれば、前に読んだ中身を使い回してよい。 */
+    text: (id: string, sha256?: string) => string;
     bytes: (id: string) => number[];
     create: (folderId: string, name: string, content: string) => string;
     /** 素材の複製だけを公開する。元のファイルの共有設定は変えない。 */

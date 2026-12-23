@@ -18,6 +18,8 @@ export const labels: Record<string, string> = {
 export type Inputs = {
   episodes: Pick<EpisodeRecord, "id" | "createdAt">[];
   sns: PublisherState; podcast: PodcastEntry[]; budget: BudgetState; timings: ProductionMetric[];
+  /** クラウド投稿エンジンが公開を確認した投稿の日時。模擬は含めない。 */
+  cloud?: number[];
 };
 const inPeriod = (at: number | undefined, period: Period) => at !== undefined && day(at) >= period.start && day(at) <= period.end;
 const sum = (values: number[]) => values.reduce((total, value) => total + value, 0);
@@ -28,7 +30,7 @@ export const periodText = (period: Period) => period.start <= period.end ? perio
 
 export function makeReport(rows: Row[], inputs: Inputs, at = Date.now()) {
   const windows = periods(at);
-  const { episodes, sns, podcast, budget, timings } = inputs;
+  const { episodes, sns, podcast, budget, timings, cloud = [] } = inputs;
   const ledger = summarize(budget, at);
   const localEpisodes = new Set([...episodes.map(row => row.id), ...podcast.map(row => row.episodeId)]);
   const metrics = comparisons(rows, at).map(row => {
@@ -46,7 +48,7 @@ export function makeReport(rows: Row[], inputs: Inputs, at = Date.now()) {
     podcasts: podcast.filter(row => inPeriod(row.history.find(event => event.status === "published")?.at, period)).length,
     shorts: sns.deliveries.filter(row => (row.state === "published" || row.device) &&
       (row.provider?.visibility ?? row.copy.visibility ?? "public") === "public" &&
-      inPeriod(row.device?.at ?? row.provider?.observedAt ?? row.resultObservedAt, period)).length,
+      inPeriod(row.device?.at ?? row.provider?.observedAt ?? row.resultObservedAt, period)).length + cloud.filter(at => inPeriod(at, period)).length,
     privateConfirmations: sns.deliveries.filter(row => (row.state === "published" || row.device) &&
       ["private", "SELF_ONLY"].includes(row.provider?.visibility ?? row.copy.visibility ?? "") &&
       inPeriod(row.device?.at ?? row.provider?.observedAt ?? row.resultObservedAt, period)).length,

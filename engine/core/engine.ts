@@ -228,6 +228,12 @@ export function tick(deps: Deps): EngineStatus {
     });
   }
 
+  // 台帳は二重投稿の記録なので消さない。古いものは、照合に要る項目だけを残して軽くする。
+  for (const job of jobs()) if (["published", "cancelled", "failed"].includes(job.state) && ports.now() - (job.history[job.history.length - 1]?.at ?? 0) > 60 * DAY && job.copy.text) {
+    job.copy = { ...job.copy, text: "", hashtags: [] };
+    job.history = job.history.slice(-2);
+  }
+
   // ── 状態 ──
   const status = snapshot(deps, ledger, attention, rejected, halted, started);
   ledger.alerted = notify(deps, status, ledger.alerted);

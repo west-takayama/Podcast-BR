@@ -54,7 +54,28 @@ function create(parent: string | null, name: string, mimeType: string, content?:
   return id;
 }
 
-const ports = (): Ports => ({
+/**
+ * 読んだ JSON の控え。04 の納品は溜まり続けるので、毎回全部を読み直すと通信回数の上限に近づく。
+ * 中身のハッシュが同じときだけ使う。壊れていても読み直すだけで、判断には影響しない。
+ */
+function textCache() {
+  type Entries = Record<string, { sha: string; text: string }>;
+  let old: Entries = {};
+  try { old = JSON.parse(drive("GET", media(need("CACHE"))).text()); } catch { /* 読み直す */ }
+  const used: Entries = {};
+  let changed = false;
+  return {
+    read(id: string, sha?: string) {
+      if (sha && old[id]?.sha === sha) return (used[id] = old[id]).text;
+      const text = drive("GET", media(id)).text();
+      if (sha) { used[id] = { sha, text }; changed = true; }
+      return text;
+    },
+    save() { if (changed) try { drive("PATCH", `${UPLOAD}/${need("CACHE")}?uploadType=media`, JSON.stringify(used), "application/json"); } catch { /* 次回また読む */ } },
+  };
+}
+
+const ports = (cache: ReturnType<typeof textCache>): Ports => ({
   now: () => Date.now(),
   uuid: () => Utilities.getUuid(),
   sha256: value => hex(typeof value === "string"
@@ -63,7 +84,7 @@ const ports = (): Ports => ({
   drive: {
     list,
     get(id) { try { return toFile(json(drive("GET", `${DRIVE}/${encodeURIComponent(id)}?supportsAllDrives=true&fields=${encodeURIComponent(FIELDS)}`))); } catch { return null; } },
-    text: id => drive("GET", media(id)).text(),
+    text: cache.read,
     bytes: id => drive("GET", media(id)).bytes(),
     // 依頼書は、中身が空のまま A04 に見えないように、書き終えてから名前を付ける。
     create(folderId, name, content) {
@@ -117,6 +138,17 @@ function ledgerFile(env: Env) {
   };
 }
 
+/** 台帳の控えを曜日ごとに1つ、7日分。Drive の版の履歴は数時間で流れてしまうため。 */
+function backup(env: Env) {
+  const now = new Date(Date.now() + 9 * 3_600_000), today = `${env}:${now.toISOString().slice(0, 10)}`;
+  if (props().getProperty("BACKUP_DAY") === today) return;
+  const name = `控え-${env}-${now.getUTCDay()}.json`, content = drive("GET", media(need(env === "live" ? "LEDGER_LIVE" : "LEDGER_SIM"))).text();
+  const existing = list(need("LEDGERS")).find(file => file.name === name);
+  if (existing) drive("PATCH", `${UPLOAD}/${existing.id}?uploadType=media`, content, "application/json");
+  else create(need("LEDGERS"), name, "application/json", content);
+  props().setProperty("BACKUP_DAY", today);
+}
+
 function config(): Config {
   const overrides = JSON.parse(props().getProperty("CONFIG") || "{}") as Partial<Config>;
   const sheetId = props().getProperty("MANGA_SHEET_ID");
@@ -134,9 +166,11 @@ export function tick(): string {
   const started = Date.now();
   try {
     const live = liveNetworks(props().getProperty("LIVE")), env: Env = live.length ? "live" : "sim";
-    const file = ledgerFile(env);
-    const status = run({ ports: ports(), config: config(), env, live, load: file.load, save: file.save, alert: mail, deadline: started + 270_000,
+    const file = ledgerFile(env), cache = textCache();
+    const status = run({ ports: ports(cache), config: config(), env, live, load: file.load, save: file.save, alert: mail, deadline: started + 270_000,
       writeStatus: (value: EngineStatus) => { drive("PATCH", `${UPLOAD}/${need("STATUS")}?uploadType=media`, JSON.stringify(value), "application/json"); } });
+    cache.save();
+    backup(env);
     props().setProperty("LAST_ERROR", "");
     return `${env === "live" ? "本番" : "模擬"}: ${status.jobs.length}件、要対応 ${status.attention.length}件、${status.tickMs}ms`;
   } catch (error) {
@@ -157,6 +191,7 @@ export function setup(): string {
   const engineId = ensure("ENGINE_ID", () => Utilities.getUuid());
   for (const env of ["sim", "live"] as const) ensure(env === "live" ? "LEDGER_LIVE" : "LEDGER_SIM",
     () => create(need("LEDGERS"), `engine-ledger-${env}.json`, "application/json", JSON.stringify(emptyLedger(env, engineId))));
+  ensure("CACHE", () => create(need("LEDGERS"), "engine-cache.json", "application/json", "{}"));
   ensure("STATUS", () => create(root, "engine-status.json", "application/json", "{}"));
   return `準備できました。「${ROOT}」フォルダを確認してください。`;
 }

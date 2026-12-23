@@ -719,6 +719,8 @@ button.primary.shorts-all-generate:active { background: #e7bc00; }
 .publisher video { width: 100%; max-height: 480px; margin-block: 12px; }
 .publisher-network { margin-block: 12px; padding: 12px; border: 1px solid #404040; border-radius: 10px; overflow-wrap: anywhere; }
 .publisher fieldset { min-width: 0; }
+.publisher label > input:not([type="checkbox"]):not([type="file"]) { display: block; width: 100%; min-height: 44px; box-sizing: border-box; }
+.publisher summary { min-height: 44px; display: list-item; align-content: center; }
 
 .analytics p, .analytics li { line-height: 1.55; }
 .analytics a { color: var(--accent); }
