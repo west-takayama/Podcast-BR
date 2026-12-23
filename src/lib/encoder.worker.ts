@@ -25,7 +25,7 @@ async function forAi(file: File): Promise<void> {
   // 間引く前に高い音を落とす。落とさないと低い音に化けて聞き取りを邪魔する。
   // 1段では新しい上限の少し上が素通りするので3段重ねる。声に要るのは 8kHz あたりまで。
   const antiAlias = factor > 1
-    ? Array.from({ length: 3 }, () => new LowPassFilter(sampleRate, numChannels, outRate * 0.40)) : [];
+    ? Array.from({ length: 3 }, () => new LowPassFilter(sampleRate, 1, outRate * 0.40)) : [];
   const pauses = new PauseFinder(outRate);
   const stream = new Mp3Stream(1, outRate, AI_BITRATE_KBPS);
   // ブロックの長さは読み手まかせ(デコーダ経由だと可変)なので、足りなければ広げる
@@ -33,26 +33,31 @@ async function forAi(file: File): Promise<void> {
   let frames = 0;
   // 間引きの位相をブロックをまたいで保つ。0 に戻すと継ぎ目でサンプルが増減し、時刻がずれる
   let phase = 0;
+  // MP3 への変換は別スレッドで進む。待つ間に次のブロックを読む(溜めるのは1つだけ)
+  let writing: Promise<void> = Promise.resolve();
 
   await reader.read(async (channels, length, fraction) => {
-    for (const filter of antiAlias) filter.process(channels, length);
+    // 先に左右を混ぜる。混ぜてから高い音を落としても結果は同じで、計算が半分で済む
+    const mixed = channels[0];
+    if (numChannels > 1) {
+      const right = channels[1];
+      for (let i = 0; i < length; i++) mixed[i] = (mixed[i] + right[i]) * 0.5;
+    }
+    for (const filter of antiAlias) filter.process([mixed], length);
     const need = Math.ceil(length / factor) + 1;
     if (mono.length < need) mono = new Float32Array(need);
     let n = 0;
-    if (numChannels === 1) {
-      const ch = channels[0];
-      for (let i = phase; i < length; i += factor) mono[n++] = ch[i];
-    } else {
-      const l = channels[0], r = channels[1];
-      for (let i = phase; i < length; i += factor) mono[n++] = (l[i] + r[i]) * 0.5;
-    }
+    for (let i = phase; i < length; i += factor) mono[n++] = mixed[i];
     phase = (phase - length) % factor;
     if (phase < 0) phase += factor;
     frames += n;
     pauses.push(mono, n);
-    await stream.write([mono], n);
+    await writing;
+    writing = stream.write([mono], n);
+    writing.catch(() => {}); // 失敗は次の await で受け取る
     self.postMessage({ type: "progress", fraction });
   });
+  await writing;
 
   const aiMp3 = await stream.finish();
   self.postMessage({ type: "done", aiMp3, durationSec: frames / outRate, pauses: pauses.result() }, [aiMp3]);
