@@ -35,9 +35,6 @@ for (let i = 1; i <= 2; i++) {
         window.publisherScope = config.scope;
         return {requestAccessToken(){config.callback({access_token:"publisher-fixture",expires_in:3600});}};
       }}}};` }));
-    // Picker の読み込み部品も本物へは取りに行かない。
-    await page.route("https://apis.google.com/js/api.js", route => route.fulfill({ contentType: "application/javascript",
-      body: "window.gapi = { load: (name, options) => { window.google.picker = {}; options.callback(); } };" }));
     await page.route(/https:\/\/(www\.googleapis\.com|generativelanguage\.googleapis\.com|app\.metricool\.com)\//, async route => {
       const req = route.request();
       const url = new URL(req.url());

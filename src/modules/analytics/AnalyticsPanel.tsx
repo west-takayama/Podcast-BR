@@ -2,7 +2,6 @@ import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { episodeIndex } from "../../lib/history";
 import { readProductionMetrics } from "../../lib/productionMetrics";
 import { readBudget } from "../budget/store";
-import { cachedEngine } from "../publisher/engineClient";
 import { publisherTransaction } from "../publisher/store";
 import { podcastTransaction } from "../publisher/podcast/store";
 import { day, dayStart, metrics, parseImport, platforms, topics, validate, type Row } from "./model";
@@ -45,10 +44,7 @@ export default function AnalyticsPanel({ apiKey, model }: { apiKey: string; mode
       podcastTransaction(false, entries => entries.map(({ cover, ...entry }) => entry)),
       readBudget(), readProductionMetrics(dayStart(day(Date.now())) - 70 * 86_400_000),
     ]).then(([saved, episodes, sns, podcast, budget, timings]) => {
-      if (!active) return;
-      const engine = cachedEngine();
-      const cloud = engine?.env === "live" ? engine.jobs.filter(job => job.state === "published" && job.at).map(job => Date.parse(job.at)) : [];
-      setRows(saved); setInputs({ episodes, sns, podcast, budget, timings, cloud });
+      if (active) { setRows(saved); setInputs({ episodes, sns, podcast, budget, timings }); }
     }).catch(() => { if (active) setError("端末の台帳を読み込めません。サイトデータの利用設定と空き容量を確認してください。"); });
     return () => { active = false; request.current?.abort(); };
   }, []);

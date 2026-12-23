@@ -108,9 +108,7 @@ function hasPlaywright() {
   for (const name of list) {
     process.stdout.write(`${name.padEnd(14)} `);
     // 同時に走らせると端末が混んで、待ち時間切れで落ちることがある。順番に回す
-    // 文字設定が UTF-8 でない環境では、日本語のダウンロード名を Chromium が落としてしまう
-    const env = { ...process.env, LC_ALL: process.env.LC_ALL || "C.UTF-8" };
-    const r = spawnSync("node", [`${name}.js`, PORT], { cwd: HERE, encoding: "utf8", env });
+    const r = spawnSync("node", [`${name}.js`, PORT], { cwd: HERE, encoding: "utf8" });
     const out = (r.stdout || "") + (r.stderr || "");
     const line =
       out.split("\n").reverse().find((l) => /^(OK|FAIL|見つかったもの|磨きどころ|速い回線)/.test(l)) ??

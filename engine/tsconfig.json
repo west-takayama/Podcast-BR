@@ -1,5 +1,0 @@
-{
-  "extends": "../tsconfig.json",
-  "compilerOptions": { "tsBuildInfoFile": "../node_modules/.cache/engine.tsbuildinfo" },
-  "include": ["."]
-}
