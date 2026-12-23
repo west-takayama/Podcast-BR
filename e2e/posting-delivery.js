@@ -3,7 +3,7 @@
 //   CONNECT_E2E=1 npx vite --host 127.0.0.1 --port 4380 --strictPort &
 //   (cd e2e && node make-fixtures.js && E2E_CHROMIUM=/usr/bin/google-chrome node posting-delivery.js http://127.0.0.1:4380)
 // Google, Drive and Gemini are mocked. Nothing reaches the real 04_ショート動画 folder.
-const { selectEpisode, scores } = require("./select-episode");
+const { scores, setEpisode, toShorts } = require("./studio");
 const assert = require("node:assert/strict");
 const { chromium } = require("playwright");
 
@@ -47,7 +47,7 @@ const candidates = { clips: [
       if (url.includes("/upload/")) return route.fulfill({ json: { file: { name: "files/mock", uri: "https://mock/audio", state: "ACTIVE" } } });
       if (url.includes(":generateContent")) {
         const prompt = route.request().postDataJSON().contents[0].parts.at(-1).text;
-        const data = prompt.includes("Spotify掲載用") ? { titles: ["検証用"], description: "テストです。" } : candidates;
+        const data = prompt.includes("概要欄を作ってください") ? { titles: ["検証用"], description: "テストです。" } : candidates;
         return route.fulfill({ json: { candidates: [{ content: { parts: [{ text: JSON.stringify(data) }] } }] } });
       }
       return route.abort();
@@ -134,8 +134,9 @@ const candidates = { clips: [
     await page.locator("input[type=password]").fill("AIzaMOCK");
     await page.getByRole("button", { name: "保存して閉じる" }).click();
     await page.locator(".production-picker input").setInputFiles(__dirname + "/speechlike.wav");
+    await toShorts(page);
     await page.getByRole("checkbox", { name: /字幕を入れる/ }).uncheck();
-    await selectEpisode(page);
+    await setEpisode(page);
     await page.getByText("出力形式 MP4（H.264 / AAC）").waitFor();
     await page.getByRole("button", { name: "推奨ショート動画をまとめて生成" }).click();
     await page.getByRole("heading", { name: /書き出した動画\(2本\)/ }).waitFor({ timeout: 120000 });

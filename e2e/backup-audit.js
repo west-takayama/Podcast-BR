@@ -1,4 +1,4 @@
-const { openLegacy } = require("./legacy-production");
+const { mockGemini } = require("./studio");
 // 控えの取り回しを確かめる。
 //
 //  A) 控えを取ったあとに手直しし、その古い控えを戻したとき、手直しは残るか
@@ -11,13 +11,6 @@ const fs = require("fs");
 const { chromium } = require("playwright");
 const PORT = process.argv[2] || "4218";
 
-const META = {
-  titles: ["元のタイトル", "別案"], description: "説明", showNotes: "- x",
-  chapters: [{ time: "00:00", label: "オープニング" }],
-  hashtags: ["#t"], transcriptSummary: "要約", keywords: ["k"],
-};
-const MODELS = { models: [{ name: "models/gemini-3-flash", supportedGenerationMethods: ["generateContent"] }] };
-
 (async () => {
   const browser = await chromium.launch(require("./browser-options"));
   const ctx = await browser.newContext({ viewport: { width: 390, height: 900 }, acceptDownloads: true });
@@ -25,18 +18,7 @@ const MODELS = { models: [{ name: "models/gemini-3-flash", supportedGenerationMe
   page.on("pageerror", (e) => console.log("PAGE ERROR:", e.message));
   const fails = [];
 
-  await page.route("**/generativelanguage.googleapis.com/**", (r) => {
-    const u = r.request().url();
-    if (u.includes("/v1beta/models?"))
-      return r.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(MODELS) });
-    if (u.includes("/upload/v1beta/files"))
-      return r.fulfill({ status: 200, contentType: "application/json",
-        body: JSON.stringify({ file: { name: "files/m", uri: "https://mock/f", state: "ACTIVE" } }) });
-    if (u.includes(":generateContent"))
-      return r.fulfill({ status: 200, contentType: "application/json",
-        body: JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify(META) }] } }] }) });
-    return r.fulfill({ status: 404, body: "no" });
-  });
+  await mockGemini(ctx);
 
   await page.goto(`http://localhost:${PORT}/`);
   if (await page.locator("input[type=password]").count()) {
@@ -52,9 +34,8 @@ const MODELS = { models: [{ name: "models/gemini-3-flash", supportedGenerationMe
   await page.click("button:has-text('保存して閉じる')");
 
   console.log("=== 1回作って、控えを取る ===");
-  await openLegacy(page);
-  await page.setInputFiles(".legacy-production .drop input[type=file]", "speechlike.wav");
-  await page.waitForSelector("h2:has-text('投稿素材が完成しました'), .error", { timeout: 300000 });
+  await page.setInputFiles(".production-picker input[type=file]", "speechlike.wav");
+  await page.waitForSelector(".title-option, .error", { timeout: 60000 });
   if (await page.locator(".error").count()) throw new Error(await page.textContent(".error"));
 
   await page.click("nav button:has-text('履歴')");
@@ -90,7 +71,7 @@ const MODELS = { models: [{ name: "models/gemini-3-flash", supportedGenerationMe
   await page.locator(".history-main").first().click();
   await page.waitForTimeout(1000);
   // 採用タイトルを別案に変える(= 控えより新しい状態)
-  await page.locator(".title-option").nth(1).click();
+  await page.locator(".title-option:visible .title-pick").nth(1).click();
   await page.waitForTimeout(1500);
   const edited = await page.locator(".history-title").first().innerText();
   console.log("  手直し後の採用タイトル:", edited.trim());
@@ -110,8 +91,7 @@ const MODELS = { models: [{ name: "models/gemini-3-flash", supportedGenerationMe
   const fresh = await browser.newContext({ viewport: { width: 390, height: 900 } });
   const p2 = await fresh.newPage();
   p2.on("pageerror", (e) => console.log("PAGE ERROR:", e.message));
-  await p2.route("**/generativelanguage.googleapis.com/**", (r) =>
-    r.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(MODELS) }));
+  await mockGemini(fresh);
   await p2.goto(`http://localhost:${PORT}/`);
   await p2.waitForTimeout(800);
   // 設定画面から始まる(キーが無いので)。まず控えを戻す

@@ -1,4 +1,4 @@
-const { selectEpisode, scores } = require("./select-episode");
+const { scores, setEpisode, toShorts } = require("./studio");
 const assert = require("node:assert/strict");
 const { chromium } = require("playwright");
 
@@ -67,7 +67,7 @@ const answer = data => ({ candidates: [{ content: { parts: [{ text: JSON.stringi
       if (req.url().includes("/upload/")) return route.fulfill({ json: { file: { name: "files/mock", uri: "https://mock/audio", state: "ACTIVE" } } });
       if (req.url().includes(":generateContent")) {
         const prompt = req.postDataJSON().contents[0].parts.at(-1).text;
-        return route.fulfill({ json: answer(prompt.includes("Spotify掲載用") ? { titles: ["検証用"], description: "テストです。" } : candidates) });
+        return route.fulfill({ json: answer(prompt.includes("概要欄を作ってください") ? { titles: ["検証用"], description: "テストです。" } : candidates) });
       }
       return route.abort();
     });
@@ -236,8 +236,9 @@ const answer = data => ({ candidates: [{ content: { parts: [{ text: JSON.stringi
     await page.locator("input[type=password]").fill("AIzaMOCK");
     await page.getByRole("button", { name: "保存して閉じる" }).click();
     await page.locator(".production-picker input").setInputFiles("speechlike.wav");
+    await toShorts(page);
     await page.getByRole("checkbox", { name: /字幕を入れる/ }).uncheck();
-    await selectEpisode(page);
+    await setEpisode(page);
     await page.getByRole("button", { name: "推奨ショート動画をまとめて生成" }).click();
     await page.getByRole("heading", { name: /書き出した動画\(2本\)/ }).waitFor({ timeout: 90000 });
     await page.getByText("Googleドライブへ保存", { exact: true }).click();
@@ -322,7 +323,7 @@ const answer = data => ({ candidates: [{ content: { parts: [{ text: JSON.stringi
     await nav.getByRole("button", { name: "設定", exact: true }).click();
     await page.getByRole("button", { name: "Googleとの接続を解除" }).click();
     await page.getByRole("status").filter({ hasText: "Google Drive：未接続" }).waitFor();
-    await nav.getByRole("button", { name: "作成", exact: true }).click();
+    await nav.getByRole("button", { name: "ショート", exact: true }).click();
     const beforeShortcut = geminiRequests;
     await page.getByRole("button", { name: "設定でGoogle Drive連携を開く" }).click();
     await page.getByRole("heading", { name: "Google Drive連携" }).waitFor();

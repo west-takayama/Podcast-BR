@@ -39,7 +39,7 @@ export default function EpisodeInfo({ feature, suggestedTitle }: { feature: Feat
         .then(() => setMessage(number ? "保存しました。これから書き出す動画に入ります。" : "回番号なしにしました。"), () => setMessage("端末に保存できませんでした。"));
     }}>
       <label>回番号<input name="number" defaultValue={feature.number} type="text" inputMode="numeric" maxLength={6} /></label>
-      <label>本編タイトル<input name="title" defaultValue={feature.title || suggestedTitle} maxLength={100} /></label>
+      <label>本編タイトル<input name="title" type="text" defaultValue={feature.title || suggestedTitle} maxLength={100} /></label>
       <button>保存</button>
     </form>
     {message && <p role="status">{message}</p>}

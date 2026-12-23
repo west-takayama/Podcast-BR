@@ -1,128 +1,122 @@
 // 画面ごしの検証をまとめて走らせる。
 //
 // 単体テスト(npm test)は部品の正しさを見る。こちらは**出来上がった物**を見る。
-// 書き出した MP3 のバイト列、切り抜きの音、クリップボードの中身、画面の寸法。
+// 書き出した動画の画素と音、Drive へ渡した3点の中身、端末に残る履歴、画面の寸法。
 // これまで見つかった不具合のほとんどは、ここでしか見えないものだった。
 //
 //   node e2e/run.js            全部
-//   node e2e/run.js patrol-ui  1つだけ
+//   node e2e/run.js screens    1つだけ
+//   E2E_JOBS=1 node e2e/run.js 順番に(遅い端末で待ち時間切れになるとき)
+//   PREVIOUS_DIST=<公開版の dist> node e2e/run.js migration   版の切り替えと切り戻し
 const { spawn, spawnSync } = require("child_process");
 const fs = require("fs");
 const path = require("path");
 
-const HERE = __dirname;
-const PORT = process.env.E2E_PORT || "4218";
+const HERE = __dirname, ROOT = path.join(HERE, "..");
+const PORT = process.env.E2E_PORT || "4218", DEV_PORT = String(Number(PORT) + 1);
+const JOBS = Number(process.env.E2E_JOBS || 3);
+const DEV = `http://127.0.0.1:${DEV_PORT}`;
 
-/** 速い順に並べる。落ちたときに早く分かるように。 */
-const ALL = [
-  "audio-entry",
-  "publisher",
-  "analytics",
-  "archived-publication",
-  "unified-production",
-  "shorts-batch",
-  "shared-shorts-paths",
-  "drive-save",
-  "ai-studio",    // AI専用変換・元音声保持・再開
-  "load",         // 起動の速さ
-  "polish",       // 画面の寸法(はみ出し・押せる大きさ)
-  "heights",      // 画面の長さと、消すときの確認
-  "patrol-ui",    // 全タブを開いて例外が出ないか
-  "shortfall",    // 返しきれないときの粘りと記録
-  "quota",        // 無料枠の上限(429)の扱い
-  "photo-leak",   // 写真が次の回に漏れないか / MP3 のタグ
-  "backup-audit", // 控えの書き出しと読み込み
-  "clip-align",   // 切り抜きが頼んだ場所か
-  "reliability",  // 失敗の内訳が台帳から読めるか
+/** dist を見るもの */
+const BUILT = [
+  "unified-production", // 作成からショートの書き出しまで通し
+  "screens",            // 4画面の巡回と寸法
+  "recovery",           // 混雑・上限・壊れた応答からの復帰
+  "archive",            // 履歴の回からショートを作る
+  "shorts-batch",       // まとめて書き出し・取り消し・再試行
+  "drive-save",         // Drive の候補保存
+  "backup-audit",       // 控えの書き出しと読み込み
+  "clip-align",         // 切り抜きが頼んだ場所か
+  "reliability",        // 失敗の内訳が台帳から読めるか
+  "migration",          // 公開版 → 新版 → 公開版
 ];
+/** 開発サーバー越しに部品を直接呼ぶもの */
+const SERVED = [
+  "posting-delivery",       // PUBLISHER へ渡す MP4・TXT・JSON
+  "history-caption-race",   // 字幕の保存と編集が重なったとき
+  "budget",                 // 予算の上限と台帳
+  "music-studio",
+  "saved-transcript",
+  "connect-drive",          // CONNECT の一巡(制作指示つき)
+  "connect-drive-settings",
+];
+/** 速さを測るもの。ほかと同時に走らせない */
+const ALONE = ["load"];
+const ALL = [...BUILT, ...SERVED, ...ALONE];
 
-function ensureFixtures() {
-  if (!fs.existsSync(path.join(HERE, "speechlike.wav"))) {
-    console.log("音声のもとを作ります…");
-    spawnSync("node", ["make-fixtures.js"], { cwd: HERE, stdio: "inherit" });
+const env = {
+  ...process.env,
+  // 文字コードの指定がない環境では、日本語名のダウンロードが化けて落ちる
+  LC_ALL: process.env.LC_ALL || "C.UTF-8",
+  BUDGET_TEST_URL: DEV + "/", HISTORY_TEST_URL: DEV + "/", MUSIC_ORIGIN: DEV, CONNECT_ORIGIN: DEV,
+  HISTORY_TEST_ROUNDS: process.env.HISTORY_TEST_ROUNDS || "4",
+  CONNECT_DIRECTION: process.env.CONNECT_DIRECTION || "1",
+};
+
+const servers = [];
+function serve(args, extra = {}) {
+  const child = spawn("npx", ["vite", ...args, "--strictPort"], { cwd: ROOT, stdio: "ignore", detached: true, env: { ...env, ...extra } });
+  servers.push(child);
+}
+const stop = () => { for (const child of servers.splice(0)) try { process.kill(-child.pid); } catch { /* すでに終わっている */ } };
+process.on("exit", stop);
+for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => process.exit(1));
+
+async function ready(url) {
+  for (let i = 0; i < 60; i++) {
+    try { if ((await fetch(url)).ok) return; } catch { /* まだ */ }
+    await new Promise(resolve => setTimeout(resolve, 250));
   }
+  throw new Error(`${url} が上がりませんでした。`);
 }
 
-function waitForServer(url, tries = 40) {
-  for (let i = 0; i < tries; i++) {
-    const r = spawnSync("curl", ["-s", "-o", "/dev/null", "-w", "%{http_code}", url], {
-      encoding: "utf8",
+function runOne(name) {
+  const started = Date.now();
+  return new Promise(resolve => {
+    const child = spawn("node", [`${name}.js`, name === "posting-delivery" ? DEV : PORT], { cwd: HERE, env });
+    let out = "";
+    for (const stream of [child.stdout, child.stderr]) stream.on("data", data => { out += data; });
+    const timer = setTimeout(() => { out += "\n4分で終わらなかったので止めました"; child.kill("SIGKILL"); }, 240_000);
+    child.on("close", code => {
+      clearTimeout(timer);
+      const lines = out.split("\n").filter(line => line.trim());
+      console.log(`${code === 0 ? "✓" : "✗"} ${name.padEnd(23)} ${String(Math.round((Date.now() - started) / 1000)).padStart(3)}秒  ${(lines.filter(line => /^OK/.test(line)).at(-1) ?? "").slice(0, 100)}`);
+      if (code === 0) for (const line of lines.filter(line => /^MOCK |操作できるまで/.test(line))) console.log("    " + line);
+      else console.log(lines.slice(-14).map(line => "    " + line).join("\n"));
+      resolve(code === 0);
     });
-    if (r.stdout === "200") return true;
-    spawnSync("sleep", ["0.5"]);
-  }
-  return false;
-}
-
-function hasPlaywright() {
-  try {
-    require.resolve("playwright");
-    return true;
-  } catch {
-    return false;
-  }
+  });
 }
 
 (async () => {
-  if (!hasPlaywright()) {
-    console.error(
-      "playwright が入っていません。次の2行を実行してからお試しください。\n" +
-        "  npm i -D playwright\n" +
-        "  npx playwright install chromium",
-    );
+  try { require.resolve("playwright"); } catch {
+    console.error("playwright が入っていません。`npm ci` のあと、必要なら `npx playwright install chromium` を実行してください。");
     process.exit(1);
   }
-  const want = process.argv.slice(2);
-  const list = want.length ? ALL.filter((n) => want.includes(n)) : ALL;
-  if (list.length === 0) {
-    console.error(`知らない名前です。使えるのは: ${ALL.join(" ")}`);
+  const want = process.argv.slice(2), unknown = want.filter(name => !ALL.includes(name));
+  if (unknown.length) {
+    console.error(`知らない名前です: ${unknown.join(" ")}\n使えるのは: ${ALL.join(" ")}`);
     process.exit(1);
   }
-
-  if (!fs.existsSync(path.join(HERE, "..", "dist", "index.html"))) {
+  const chosen = names => want.length ? names.filter(name => want.includes(name)) : names;
+  if (chosen([...BUILT, ...ALONE]).length && !fs.existsSync(path.join(ROOT, "dist", "index.html"))) {
     console.error("先に `npm run build` を実行してください。");
     process.exit(1);
   }
-  ensureFixtures();
+  if (!fs.existsSync(path.join(HERE, "speechlike.wav"))) spawnSync("node", ["make-fixtures.js"], { cwd: HERE, stdio: "inherit" });
 
-  const server = spawn("npx", ["vite", "preview", "--port", PORT, "--strictPort"], {
-    cwd: path.join(HERE, ".."),
-    stdio: "ignore",
-    detached: true,
-  });
-  const stop = () => {
-    try {
-      process.kill(-server.pid);
-    } catch {
-      /* すでに終わっている */
-    }
-  };
-  process.on("exit", stop);
-
-  if (!waitForServer(`http://localhost:${PORT}/`)) {
-    console.error(`localhost:${PORT} が上がりませんでした。`);
-    stop();
-    process.exit(1);
+  if (chosen([...BUILT, ...ALONE]).length) { serve(["preview", "--port", PORT]); await ready(`http://localhost:${PORT}/`); }
+  if (chosen(SERVED).length) {
+    serve(["--mode", "private", "--host", "127.0.0.1", "--port", DEV_PORT], { CONNECT_E2E: "1", VITE_CONNECT_FOLDER_ID: "fixture-connect-folder" });
+    await ready(DEV + "/");
   }
 
-  const failed = [];
-  for (const name of list) {
-    process.stdout.write(`${name.padEnd(14)} `);
-    // 同時に走らせると端末が混んで、待ち時間切れで落ちることがある。順番に回す
-    const r = spawnSync("node", [`${name}.js`, PORT], { cwd: HERE, encoding: "utf8" });
-    const out = (r.stdout || "") + (r.stderr || "");
-    const line =
-      out.split("\n").reverse().find((l) => /^(OK|FAIL|見つかったもの|磨きどころ|速い回線)/.test(l)) ??
-      "(結果が読めません)";
-    console.log(line.slice(0, 110));
-    for (const measurement of out.split("\n").filter(line => line.startsWith("MOCK "))) console.log(`    ${measurement}`);
-    if (r.status !== 0) {
-      failed.push(name);
-      console.log(out.split("\n").filter((l) => l.trim()).slice(-12).map((l) => `    ${l}`).join("\n"));
-    }
-  }
-
+  const failed = [], queue = chosen([...BUILT, ...SERVED]);
+  await Promise.all(Array.from({ length: JOBS }, async () => {
+    for (let name; (name = queue.shift());) if (!await runOne(name)) failed.push(name);
+  }));
+  for (const name of chosen(ALONE)) if (!await runOne(name)) failed.push(name);
   stop();
-  console.log(failed.length ? `\n❌ 落ちた: ${failed.join(" ")}` : `\n✅ ${list.length}本すべて通過`);
+  console.log(failed.length ? `\n❌ 落ちた: ${failed.join(" ")}` : `\n✅ ${chosen(ALL).length}本すべて通過`);
   process.exit(failed.length ? 1 : 0);
-})();
+})().catch(error => { console.error(error.message); process.exit(1); });

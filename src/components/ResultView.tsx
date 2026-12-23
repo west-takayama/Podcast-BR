@@ -1,4 +1,4 @@
-import { lazy, Suspense, useState } from "react";
+import { lazy, Suspense } from "react";
 import CopyButton from "./CopyButton";
 import ClipStudio from "./ClipStudio";
 import EpisodeText from "./EpisodeText";
@@ -22,7 +22,6 @@ export default function ResultView({ episode, meta, audioUrl, active, settings, 
   onEdit: (patch: Partial<EpisodeMeta>) => void;
   onCastChange: (cast: string) => void;
 }) {
-  const [music, setMusic] = useState(false);
   const fileName = episode.originalAudio ? episode.fileName : episode.fileName.replace(/\.[a-z0-9]+$/i, ".mp3");
   const social = Object.entries({ X: meta.social?.x, Instagram: meta.social?.instagram, "メール・ブログ": meta.social?.newsletter }).filter((entry): entry is [string, string] => !!entry[1]);
   return <>
@@ -36,10 +35,7 @@ export default function ResultView({ episode, meta, audioUrl, active, settings, 
     {(episode.audio || !!meta.clips?.length) && <ClipStudio clips={meta.clips ?? []} source={episode.audio} episodeId={episode.id} sourceRevision={episode.sourceRevision}
       transcriptRevision={episode.transcriptRevision} transcript={episode.transcript} uploaded={episode.uploaded} durationSec={episode.durationSec} originalAudio={!!episode.originalAudio}
       fileName={fileName} settings={settings} onModelChanged={onModelChanged} onClipsFound={clips => onEdit({ clips })} />}
-    <details className="card fold" onToggle={event => { if (event.currentTarget.open) setMusic(true); }}>
-      <summary>MUSIC STUDIO（この回から楽曲案を作る）</summary>
-      {music && active && <Suspense fallback={<p className="muted">読み込み中…</p>}><MusicStudio key={episode.id} episodeId={episode.id} apiKey={settings.apiKey} model={settings.model} /></Suspense>}
-    </details>
+    {active && <Suspense fallback={null}><MusicStudio key={episode.id} episodeId={episode.id} apiKey={settings.apiKey} model={settings.model} /></Suspense>}
     {social.length > 0 && <details className="card fold"><summary>以前に作ったSNS告知文</summary>
       {social.map(([name, text]) => <div key={name} className="result-block"><div className="result-head"><h2>{name}</h2><CopyButton text={text} /></div><div className="result-body">{text}</div></div>)}
     </details>}

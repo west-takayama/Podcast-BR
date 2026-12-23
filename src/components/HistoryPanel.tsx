@@ -79,7 +79,12 @@ export default function HistoryPanel({
   /** 検索から開いた場面。その回の切り抜き候補の先頭に差し込む。 */
   const [picked, setPicked] = useState<Hit | null>(null);
 
-  const refresh = () => listEpisodes().then(setRecords);
+  // 音声は読むたびに別の Blob になる。同じ素材なら前のものを使い続けないと、
+  // 開いている回のショート編集が作り直され、書き出した動画が画面から消える
+  const refresh = () => listEpisodes().then((rows) => setRecords((prev) => rows.map((row) => {
+    const audio = prev?.find((old) => old.id === row.id && old.sourceRevision === row.sourceRevision)?.audio;
+    return row.audio && audio?.size === row.audio.size ? { ...row, audio } : row;
+  })));
 
   // 作成画面で増えた回を、戻ってきたときに反映する
   useEffect(() => { if (active) void refresh(); }, [active]);

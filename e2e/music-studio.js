@@ -73,7 +73,9 @@ const origin = process.env.MUSIC_ORIGIN || "http://127.0.0.1:4396";
     const section = page.locator(".music-studio");
     const open = async title => {
       await page.getByRole("button", { name: "履歴", exact: true }).click();
-      await page.locator(".history-title").getByText(title, { exact: true }).click();
+      // 履歴は、離れて戻っても開いていた回を保つ
+      const row = page.locator(".history-title").getByText(title, { exact: true });
+      if (!await section.isVisible()) await row.click();
       await section.locator("summary").first().click();
     };
     await open("古い回");

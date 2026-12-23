@@ -1,4 +1,4 @@
-const { selectEpisode, scores } = require("./select-episode");
+const { scores, setEpisode } = require("./studio");
 // Run against Vite dev so the fixture and the app use the same IndexedDB implementation.
 const assert = require("node:assert/strict");
 const { readFileSync } = require("node:fs");
@@ -69,7 +69,7 @@ async function verify(browser, round, underLoad) {
     await page.getByRole("textbox", { name: "字幕 1", exact: true }).waitFor({ state: "detached" });
     await showCaptions(freshFull);
     if (round === 0) {
-      await selectEpisode(page);
+      await setEpisode(page);
       await page.getByRole("button", { name: /推奨ショート動画をまとめて生成/ }).click();
       await page.getByRole("heading", { name: /書き出した動画\(1本\)/ }).waitFor({timeout: 90_000});
       assert.equal(await page.locator(".clip-result a[download]").count(), 1);
