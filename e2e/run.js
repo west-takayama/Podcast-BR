@@ -33,6 +33,7 @@ const ALL = [
   "photo-leak",   // 写真が次の回に漏れないか / MP3 のタグ
   "backup-audit", // 控えの書き出しと読み込み
   "clip-align",   // 切り抜きが頼んだ場所か
+  "reliability",  // 失敗の内訳が台帳から読めるか
 ];
 
 function ensureFixtures() {

@@ -63,11 +63,12 @@ import { TONE_LABELS, TITLE_STYLE_LABELS, type Tone, type TitleStyle } from "../
 import { listModels, pickDefaultModel, type ModelInfo } from "../lib/gemini";
 
 const BudgetPanel = lazy(() => import("../modules/budget/BudgetPanel"));
+const ReliabilityDiagnostics = lazy(() => import("./ReliabilityDiagnostics"));
 const TimingDiagnostics = lazy(() => import("./TimingDiagnostics"));
 
 interface Props {
   settings: Settings;
-  checkModels: boolean;
+  checkModels?: boolean;
   /**
    * setState と同じ形にしてある。モデル一覧の取得は非同期で、
    * その間に利用者が別の項目を編集しうるため、更新関数を渡せる必要がある。
@@ -327,7 +328,7 @@ export default function SettingsPanel({ settings, onChange, onClose, checkModels
         {opened.budget && <Suspense fallback={<p className="muted">読み込み中…</p>}><BudgetPanel /></Suspense>}
       </details>
       <LegacyData />
-      <Suspense fallback={null}><TimingDiagnostics /></Suspense>
+      <Suspense fallback={null}><ReliabilityDiagnostics /><TimingDiagnostics /></Suspense>
       <ErrorLog />
 
       <button className="primary" onClick={onClose}>

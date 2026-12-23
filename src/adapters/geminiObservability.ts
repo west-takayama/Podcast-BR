@@ -114,7 +114,14 @@ export async function observeGeminiRequest<T extends { status: number }>(
         const reason = result?.candidates?.[0]?.finishReason;
         const block = result?.promptFeedback?.blockReason;
         const blocked = block && block !== "BLOCK_REASON_UNSPECIFIED" && !result?.candidates?.length;
-        if (blocked || (reason && reason !== "STOP")) error = "ProviderStopped";
+        // 止まった理由を区別して残す。打つ手が違う:
+        // 長さ上限なら頼む量を減らす、安全フィルタなら押し直すと通ることがある。
+        // ひとまとめの "ProviderStopped" では、記録を見ても原因が分からない。
+        if (blocked || (reason && reason !== "STOP")) {
+          error = reason === "MAX_TOKENS" ? "MaxTokens"
+            : reason === "SAFETY" || block === "SAFETY" ? "Safety"
+            : "ProviderStopped";
+        }
         if (reason === "SAFETY") billing = "input-only";
         else if (blocked || (reason && !["STOP", "MAX_TOKENS", "CONTINUATION"].includes(reason))) billing = "none";
       } catch { error = "UnreadableResponse"; }

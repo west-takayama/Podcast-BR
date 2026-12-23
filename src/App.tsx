@@ -115,7 +115,7 @@ export default function App() {
       <Suspense fallback={<div className="card muted">読み込み中…</div>}>
         {tab === "settings" && <>
           {/* キーが無いうちは何も作れない。先にキーを入れてもらう */}
-          {needsKey && <SettingsPanel settings={settings} onChange={setSettings} onClose={() => setTab(returnTab)} />}
+          {needsKey && <SettingsPanel checkModels settings={settings} onChange={setSettings} onClose={() => setTab(returnTab)} />}
           <DriveSettings focusHeading={openedFromDrive} />
           {!needsKey && <SettingsPanel checkModels={!openedFromDrive} settings={settings} onChange={setSettings} onClose={() => setTab(returnTab)} />}
         </>}
