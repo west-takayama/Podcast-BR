@@ -1,3 +1,5 @@
+const { selectEpisode } = require("./select-episode");
+const { openLegacy } = require("./legacy-production");
 // 切り抜きが「頼んだ場所」を切り出しているか。
 //
 // ここがずれていると、縦型ショートの中身が別の場面になる。しかも
@@ -78,7 +80,7 @@ async function countBeeps(url) {
 
 (async () => {
   makeMarkedWav("marked.wav");
-  const browser = await chromium.launch({ executablePath: "/opt/pw-browsers/chromium" });
+  const browser = await chromium.launch(require("./browser-options"));
   const ctx = await browser.newContext({ viewport: { width: 390, height: 900 } });
   const page = await ctx.newPage();
   page.on("pageerror", (e) => console.log("PAGE ERROR:", e.message));
@@ -106,7 +108,8 @@ async function countBeeps(url) {
   }
 
   console.log("=== 目印入りの音を変換する ===");
-  await page.setInputFiles(".drop input[type=file]", "marked.wav");
+  await openLegacy(page);
+  await page.setInputFiles(".legacy-production .drop input[type=file]", "marked.wav");
   await page.waitForSelector("h2:has-text('投稿素材が完成しました'), .error", { timeout: 300000 });
   if (await page.locator(".error").count()) throw new Error(await page.textContent(".error"));
 
@@ -120,6 +123,8 @@ async function countBeeps(url) {
   console.log(`\n=== 「${RANGE.start}〜${RANGE.end}」を切り抜く ===`);
   const studio = page.locator(".card").filter({ has: page.locator(".clip-trim") }).first();
   await studio.scrollIntoViewIfNeeded();
+  await studio.getByRole("checkbox", { name: /字幕を入れる/ }).uncheck();
+  await selectEpisode(page);
   const btn = studio.locator("button").filter({ hasText: "縦型" }).first();
   if (!(await btn.count())) {
     console.log("  ボタン:", (await studio.locator("button").allInnerTexts()).join(" / "));
@@ -133,6 +138,11 @@ async function countBeeps(url) {
     } else {
       const src = await page.locator("video.card-preview").first().getAttribute("src");
       const got = await page.evaluate(countBeeps, src);
+      await page.locator("video.card-preview").first().evaluate(video => { video.preload = "metadata"; video.load(); });
+      await page.waitForFunction(() => document.querySelector("video.card-preview")?.videoWidth > 0);
+      const dimensions = await page.locator("video.card-preview").first().evaluate(video => [video.videoWidth, video.videoHeight]);
+      if (dimensions[0] !== 1080 || dimensions[1] !== 1920) fails.push(`縦型寸法が違う(${dimensions.join("x")})`);
+      console.log("  縦型寸法:", dimensions.join("x"));
       console.log("  切り抜きの長さ:", got.seconds.toFixed(1), "秒(頼んだのは 12秒)");
       console.log("  中に入っていた目印:", got.groups.slice(0, 8).map((g) => `${g.n}個`).join(" "));
       const first = got.groups[0];

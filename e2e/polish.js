@@ -1,3 +1,4 @@
+const { openLegacy } = require("./legacy-production");
 // スマホで使う道具としての作りを測る。
 //
 //  1) 横にはみ出していないか(390px 幅で横スクロールが出ると片手で扱えない)
@@ -86,7 +87,7 @@ const measure = () => {
 };
 
 (async () => {
-  const browser = await chromium.launch({ executablePath: "/opt/pw-browsers/chromium" });
+  const browser = await chromium.launch(require("./browser-options"));
   const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 3 });
   const page = await ctx.newPage();
   page.on("pageerror", (e) => console.log("PAGE ERROR:", e.message));
@@ -132,20 +133,21 @@ const measure = () => {
 
   await page.fill("input[type=password]", "AIzaMOCK");
   await page.waitForTimeout(1200);
-  await page.locator("input[type=text]").first().fill("ブリッジラジオ");
+  await page.getByLabel(/番組名/).fill("ブリッジラジオ");
   await report("設定(入力後)");
   await page.click("button:has-text('保存して閉じる')");
   await page.waitForTimeout(500);
   await report("作成(待機)");
 
   console.log("\n=== 変換して結果画面 ===");
-  await page.setInputFiles(".drop input[type=file]", "speechlike.wav");
+  await openLegacy(page);
+  await page.setInputFiles(".legacy-production .drop input[type=file]", "speechlike.wav");
   await page.waitForSelector("h2:has-text('投稿素材が完成しました'), .error", { timeout: 300000 });
   await report("結果");
   await page.screenshot({ path: "polish-result.png", fullPage: true });
 
   console.log("\n=== 各タブ ===");
-  for (const t of ["ショート", "次の回", "履歴", "設定"]) {
+  for (const t of ["作成", "次の回", "履歴", "設定"]) {
     await page.click(`nav button:has-text('${t}')`);
     await page.waitForTimeout(800);
     await report(t);

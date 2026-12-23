@@ -1,4 +1,5 @@
 import { useEffect, useState, type Dispatch, type SetStateAction } from "react";
+import TimingDiagnostics from "./TimingDiagnostics";
 import CopyButton from "./CopyButton";
 import { clearErrors, errorsAsText, loadErrors, summarize } from "../lib/errorLog";
 
@@ -63,6 +64,7 @@ import { listModels, pickDefaultModel, type ModelInfo } from "../lib/gemini";
 
 interface Props {
   settings: Settings;
+  checkModels: boolean;
   /**
    * setState と同じ形にしてある。モデル一覧の取得は非同期で、
    * その間に利用者が別の項目を編集しうるため、更新関数を渡せる必要がある。
@@ -71,13 +73,16 @@ interface Props {
   onClose: () => void;
 }
 
-export default function SettingsPanel({ settings, onChange, onClose }: Props) {
+export default function SettingsPanel({ settings, onChange, onClose, checkModels }: Props) {
+  const [editedKey, setEditedKey] = useState(false);
+  const shouldCheckModels = checkModels || editedKey;
   const [models, setModels] = useState<ModelInfo[] | null>(null);
   const [modelError, setModelError] = useState("");
 
   // モデル一覧はキーを入れた時点で取りに行く。Google 側の廃止でアプリ内の
   // 固定リストが古くなる問題を避けるため、選択肢は常に API の返り値から作る。
   useEffect(() => {
+    if (!shouldCheckModels) return;
     if (!settings.apiKey) {
       setModels(null);
       return;
@@ -113,7 +118,7 @@ export default function SettingsPanel({ settings, onChange, onClose }: Props) {
       clearTimeout(timer);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [settings.apiKey]);
+  }, [settings.apiKey, shouldCheckModels]);
 
   const setPrompt = <K extends keyof Settings["prompt"]>(
     key: K,
@@ -133,7 +138,10 @@ export default function SettingsPanel({ settings, onChange, onClose }: Props) {
           type="password"
           value={settings.apiKey}
           placeholder="AIza..."
-          onChange={(e) => onChange({ ...settings, apiKey: e.target.value.trim() })}
+          onChange={(e) => {
+            setEditedKey(true);
+            onChange({ ...settings, apiKey: e.target.value.trim() });
+          }}
         />
       </label>
       <p className="muted">
@@ -156,7 +164,7 @@ export default function SettingsPanel({ settings, onChange, onClose }: Props) {
           disabled={!models || models.length === 0}
           onChange={(e) => onChange({ ...settings, model: e.target.value })}
         >
-          {models === null && <option>{settings.apiKey ? "取得中…" : "APIキーを入力してください"}</option>}
+          {models === null && <option>{settings.apiKey ? (shouldCheckModels ? "取得中…" : settings.model) : "APIキーを入力してください"}</option>}
           {models
             ?.map((m, i) => (
               <option key={m.id} value={m.id}>
@@ -166,6 +174,18 @@ export default function SettingsPanel({ settings, onChange, onClose }: Props) {
             ))}
         </select>
       </label>
+      <label>
+        ショート字幕モデル
+        <select value={settings.captionModel ?? ""} onChange={event =>
+          onChange(prev => ({ ...prev, captionModel: event.target.value || undefined }))}>
+          <option value="">制作モデルと同じ</option>
+          {settings.captionModel && !models?.some(model => model.id === settings.captionModel) &&
+            <option value={settings.captionModel}>{settings.captionModel}</option>}
+          {models?.filter(model => /^gemini-\d+(?:\.\d+)?-flash(?:-lite)?(?:-preview(?:-[a-z0-9-]+)?)?$/.test(model.id))
+            .map(model => <option key={model.id} value={model.id}>{model.displayName}</option>)}
+        </select>
+      </label>
+
       {modelError ? (
         <p className="muted">⚠️ {modelError}</p>
       ) : (
@@ -309,7 +329,7 @@ export default function SettingsPanel({ settings, onChange, onClose }: Props) {
         入力を見ることになる。畳んでおいて、必要なときだけ開く。
       */}
       <details className="fold section-fold">
-        <summary>見た目・書き出し・音声処理(一度決めたら触らなくて大丈夫)</summary>
+        <summary>見た目・従来の複数トラック合成設定</summary>
 
       <h3>見た目</h3>
       <label>
@@ -325,6 +345,7 @@ export default function SettingsPanel({ settings, onChange, onClose }: Props) {
         並んだときに番組として見分けやすくなります。
       </p>
 
+      <p className="muted">以下は任意の複数トラック合成専用です。通常制作は元音声を保持し、AI用軽量化だけを行います。</p>
       <h3>書き出し</h3>
       <label className="check">
         <input
@@ -404,10 +425,11 @@ export default function SettingsPanel({ settings, onChange, onClose }: Props) {
         無音カット(1秒を超える沈黙を詰める)
       </label>
       <p className="muted">
-        音量の正規化は常に適用されます。処理はすべて端末内で行われ、音声がサーバーに送られることはありません(生成時のみ Gemini に送信)。
+        複数トラック合成では音量の正規化を適用します。処理はすべて端末内で行われ、音声がサーバーに送られることはありません(生成時のみ Gemini に送信)。
       </p>
       </details>
 
+      <TimingDiagnostics />
       <ErrorLog />
 
       <button className="primary" onClick={onClose}>

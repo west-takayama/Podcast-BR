@@ -3,6 +3,7 @@
 // 保存はすべて端末内で完結し、外部には送信されない。
 
 import type { EpisodeMeta, TranscriptSegment, UploadedAudio } from "./gemini";
+import { musicId, type SavedMusic } from "../modules/music/music";
 import type { AudioReport } from "./audio/report";
 
 const DB_NAME = "podcast-br";
@@ -38,9 +39,15 @@ export interface EpisodeRecord {
   removedSec: number;
   meta: EpisodeMeta;
   chosenTitle: string;
+  originalAudio?: boolean;
+  sourceRevision?: string;
+  transcriptRevision?: string;
+  publishedGuid?: string;
   audio?: Blob; // 古い履歴では削除されている場合がある
   /** 全文書き起こし。作った回だけ入る。 */
   transcript?: TranscriptSegment[];
+  music?: SavedMusic;
+  musicVersions?: SavedMusic[];
   /** アップロード済み音声の参照。48時間以内なら文章だけ作り直せる。 */
   uploaded?: UploadedAudio;
   /** 端末側で検出した話の切り替わり候補(秒)。作り直しでも使う。 */
@@ -80,9 +87,9 @@ function tx<T>(
       new Promise<T>((resolve, reject) => {
         const transaction = db.transaction(storeName, mode);
         const req = fn(transaction.objectStore(storeName));
-        req.onsuccess = () => resolve(req.result);
+        transaction.onabort = () => { db.close(); reject(transaction.error ?? new Error("履歴の操作を中断しました")); };
         req.onerror = () => reject(req.error ?? new Error("履歴の操作に失敗しました"));
-        transaction.oncomplete = () => db.close();
+        transaction.oncomplete = () => { db.close(); resolve(req.result); };
       }),
   );
 }
@@ -92,18 +99,225 @@ export async function listEpisodes(): Promise<EpisodeRecord[]> {
   return all.sort((a, b) => b.createdAt - a.createdAt);
 }
 
-export async function saveEpisode(record: EpisodeRecord): Promise<void> {
-  await tx("readwrite", (s) => s.put({ updatedAt: Date.now(), ...record }));
+export async function episodeIndex(): Promise<Pick<EpisodeRecord, "id" | "createdAt">[]> {
+  const db = await openDb();
+  try {
+    return await new Promise((resolve, reject) => {
+      const transaction = db.transaction(STORE, "readonly");
+      const rows: Pick<EpisodeRecord, "id" | "createdAt">[] = [];
+      const query = transaction.objectStore(STORE).openCursor();
+      query.onsuccess = () => {
+        const cursor = query.result;
+        if (!cursor) return;
+        const { id, createdAt } = cursor.value as EpisodeRecord;
+        rows.push({ id, createdAt });
+        cursor.continue();
+      };
+      transaction.oncomplete = () => resolve(rows);
+      transaction.onabort = () => reject(transaction.error ?? new Error("制作履歴を開けません。"));
+    });
+  } finally { db.close(); }
+}
+
+export const getEpisode = (id: string) => tx<EpisodeRecord | undefined>("readonly", (store) => store.get(id));
+
+export async function readProductionEntry<T>(id: string): Promise<T | undefined> {
+  const row = await tx<{ value: T } | undefined>("readonly", (store) => store.get(id), ASSET_STORE);
+  return row?.value;
+}
+
+export const writeProductionEntry = (id: string, value: unknown) =>
+  tx("readwrite", (store) => store.put({ id, value }), ASSET_STORE);
+
+async function writeStores(names: string | string[], write: (transaction: IDBTransaction) => void) {
+  const db = await openDb();
+  await new Promise<void>((resolve, reject) => {
+    const transaction = db.transaction(names, "readwrite");
+    transaction.oncomplete = () => { db.close(); resolve(); };
+    transaction.onabort = () => { db.close(); reject(transaction.error ?? new Error("端末に保存できませんでした")); };
+    write(transaction);
+  });
+}
+
+export const episodeMusicVersions = (episode?: EpisodeRecord) =>
+  episode?.musicVersions ?? (episode?.music ? [episode.music] : []);
+
+export async function saveEpisodeMusic(id: string, music: SavedMusic, expected: {
+  musicRevision?: string; sourceRevision?: string; transcriptRevision?: string;
+}): Promise<SavedMusic[]> {
+  let conflict = "";
+  let versions: SavedMusic[] = [];
+  try {
+    await writeStores(STORE, transaction => {
+      const store = transaction.objectStore(STORE);
+      const request = store.get(id);
+      request.onsuccess = () => {
+        const episode = request.result as EpisodeRecord | undefined;
+        versions = episodeMusicVersions(episode);
+        const index = versions.findIndex(item => musicId(item) === musicId(music));
+        if (!episode || versions[index]?.revision !== expected.musicRevision ||
+            (expected.musicRevision === undefined && index >= 0) ||
+            episode.sourceRevision !== expected.sourceRevision || episode.transcriptRevision !== expected.transcriptRevision) {
+          conflict = "履歴または文字起こしが別の画面で変更されました。編集中の内容をコピーしてから開き直してください。";
+          transaction.abort();
+          return;
+        }
+        versions = index < 0 ? [...versions, music] : versions.map((item, i) => i === index ? music : item);
+        store.put({ ...episode, musicVersions: versions, updatedAt: Date.now() });
+      };
+    });
+  } catch (error) {
+    if (conflict) throw new Error(conflict);
+    throw error;
+  }
+  return versions;
+}
+
+export function writeProductionSource(id: string, file: File, activeKey: string, active: unknown) {
+  return writeStores(ASSET_STORE, transaction => {
+    const store = transaction.objectStore(ASSET_STORE);
+    store.put({ id, value: file });
+    store.put({ id: activeKey, value: active });
+  });
+}
+
+export async function saveEpisode(record: EpisodeRecord, stagedAudioKey?: string): Promise<void> {
+  const row = { updatedAt: Date.now(), ...record };
+  if (stagedAudioKey) {
+    await writeStores([STORE, ASSET_STORE], transaction => {
+      transaction.objectStore(STORE).put(row);
+      transaction.objectStore(ASSET_STORE).delete(stagedAudioKey);
+    });
+  } else {
+    await tx("readwrite", (store) => store.put(row));
+  }
   await pruneAudio();
+}
+
+// A revision event carries only the local episode ID. It invalidates open editors in other tabs.
+const revisionListeners = new Set<(id: string) => void>();
+let revisionChannel: BroadcastChannel | undefined;
+
+function getRevisionChannel() {
+  if (!revisionChannel && typeof window !== "undefined" && typeof BroadcastChannel !== "undefined") {
+    revisionChannel = new BroadcastChannel("podcast-br-episode-revision");
+    revisionChannel.onmessage = ({ data }) => {
+      if (typeof data === "string") revisionListeners.forEach(listener => listener(data));
+    };
+  }
+  return revisionChannel;
+}
+
+export function subscribeEpisodeRevisions(listener: (id: string) => void) {
+  getRevisionChannel();
+  revisionListeners.add(listener);
+  return () => { revisionListeners.delete(listener); };
 }
 
 export async function updateEpisode(
   id: string,
-  patch: Partial<EpisodeRecord>,
+  patch: Partial<EpisodeRecord> | ((existing: EpisodeRecord) => Partial<EpisodeRecord>),
+  preserveSource = false,
 ): Promise<void> {
-  const existing = await tx<EpisodeRecord | undefined>("readonly", (s) => s.get(id));
-  if (!existing) return;
-  await tx("readwrite", (s) => s.put({ ...existing, ...patch, id, updatedAt: Date.now() }));
+  let revisionChanged = false;
+  await writeStores(STORE, transaction => {
+    const store = transaction.objectStore(STORE);
+    const request = store.get(id);
+    request.onsuccess = () => {
+      const existing = request.result as EpisodeRecord | undefined;
+      if (!existing) return;
+      const changes = typeof patch === "function" ? patch(existing) : patch;
+      if (!Object.keys(changes).length) return;
+      const updatedAt = "updatedAt" in changes ? changes.updatedAt : Date.now();
+      const next = { ...existing, ...changes, id, updatedAt };
+      if ("transcript" in changes) next.transcriptRevision = crypto.randomUUID();
+      if ("audio" in changes && !preserveSource) {
+        next.sourceRevision = crypto.randomUUID();
+        delete next.publishedGuid;
+        if (!("transcript" in changes)) {
+          delete next.transcript;
+          delete next.transcriptRevision;
+        }
+      }
+      revisionChanged = "transcript" in changes || ("audio" in changes && !preserveSource);
+      store.put(next);
+    };
+  });
+  if (revisionChanged) {
+    revisionListeners.forEach(listener => listener(id));
+    getRevisionChannel()?.postMessage(id);
+  }
+}
+
+export async function findPublishedEpisode(guid: string): Promise<EpisodeRecord | undefined> {
+  const db = await openDb();
+  try {
+    return await new Promise((resolve, reject) => {
+      const transaction = db.transaction(STORE, "readonly");
+      const query = transaction.objectStore(STORE).openCursor();
+      let match: EpisodeRecord | undefined;
+      query.onsuccess = () => {
+        const cursor = query.result;
+        if (!cursor) return;
+        const row = cursor.value as EpisodeRecord;
+        if (row.publishedGuid === guid || row.id === `published:${guid}`) match = row;
+        else cursor.continue();
+      };
+      transaction.oncomplete = () => resolve(match);
+      transaction.onabort = () => reject(transaction.error ?? new Error("制作履歴を開けません。"));
+    });
+  } finally { db.close(); }
+}
+
+export async function attachSavedTranscript(snapshot: EpisodeRecord, guid: string, transcript: TranscriptSegment[]) {
+  let attached = false;
+  await writeStores(STORE, transaction => {
+    const store = transaction.objectStore(STORE);
+    const query = store.openCursor();
+    let current: EpisodeRecord | undefined;
+    query.onsuccess = () => {
+      const cursor = query.result;
+      if (cursor) {
+        const row = cursor.value as EpisodeRecord;
+        if (row.id === snapshot.id) current = row;
+        else if (row.publishedGuid === guid || row.id === `published:${guid}`) return;
+        cursor.continue();
+        return;
+      }
+      if (!current || current.transcript?.length || current.sourceRevision !== snapshot.sourceRevision ||
+          current.transcriptRevision !== snapshot.transcriptRevision || current.durationSec !== snapshot.durationSec ||
+          (current.publishedGuid !== undefined && current.publishedGuid !== guid)) return;
+      store.put({ ...current, publishedGuid: guid, transcript,
+        transcriptRevision: crypto.randomUUID(), updatedAt: Date.now() });
+      attached = true;
+    };
+  });
+  if (!attached) throw new Error("制作履歴が更新されたか、この配信回は登録済みです。履歴を確認してください。");
+  revisionListeners.forEach(listener => listener(snapshot.id));
+  getRevisionChannel()?.postMessage(snapshot.id);
+}
+
+export async function registerTranscriptEpisode(guid: string, title: string, durationSec: number, transcript: TranscriptSegment[]) {
+  const id = `published:${guid}`;
+  await writeStores(STORE, transaction => {
+    const store = transaction.objectStore(STORE);
+    const query = store.openCursor();
+    query.onsuccess = () => {
+      const cursor = query.result;
+      if (cursor) {
+        if ((cursor.value as EpisodeRecord).publishedGuid === guid) transaction.abort();
+        else cursor.continue();
+        return;
+      }
+      const record: EpisodeRecord = {
+        id, createdAt: Date.now(), fileName: title, durationSec, removedSec: 0, chosenTitle: title,
+        meta: { titles: [title], description: "", showNotes: "", chapters: [], hashtags: [], transcriptSummary: "", keywords: [] },
+        publishedGuid: guid, transcript, transcriptRevision: crypto.randomUUID(),
+      };
+      store.add(record);
+    };
+  });
+  return id;
 }
 
 export async function deleteEpisode(id: string): Promise<void> {
@@ -115,8 +329,7 @@ async function pruneAudio(): Promise<void> {
   const all = await listEpisodes();
   const stale = all.slice(MAX_AUDIO_RETAINED).filter((r) => r.audio);
   for (const record of stale) {
-    const { audio: _audio, ...rest } = record;
-    await tx("readwrite", (s) => s.put(rest as EpisodeRecord));
+    await updateEpisode(record.id, current => ({ audio: undefined, updatedAt: current.updatedAt }), true);
   }
 }
 
@@ -130,8 +343,7 @@ export async function dropAllAudio(): Promise<void> {
   const all = await listEpisodes();
   for (const record of all) {
     if (!record.audio) continue;
-    const { audio: _audio, ...rest } = record;
-    await tx("readwrite", (s) => s.put(rest as EpisodeRecord));
+    await updateEpisode(record.id, current => ({ audio: undefined, updatedAt: current.updatedAt }), true);
   }
 }
 
@@ -146,6 +358,7 @@ export async function dropAllAudio(): Promise<void> {
  * Blob なら実体をディスクに持てるうえ、そのまま再生や添付に使える。
  */
 export interface PendingConversion {
+  episodeId?: string;
   id: typeof PENDING_KEY;
   createdAt: number;
   fileName: string;
@@ -160,7 +373,8 @@ export interface PendingConversion {
   mp3: Blob;
   /** AI 送信用の 32kbps モノラル。 */
   aiMp3: Blob;
-  report: AudioReport;
+  originalAudio?: boolean;
+  report: AudioReport | null;
   /** アップロードまで済んでいれば、復帰後の送信も省ける。 */
   uploaded?: UploadedAudio;
   /** 変換前に打ち込んだ出演者。開き直しても消えないように控える。 */

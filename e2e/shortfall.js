@@ -1,3 +1,4 @@
+const { openLegacy } = require("./legacy-production");
 // 返しきれなかったときに、項目を減らして通し直せるか。
 //
 //  A) 1回目が途中で切れる → 2回目は項目を減らして頼み、結果が出る
@@ -33,7 +34,7 @@ const TRUNCATED = JSON.stringify(FULL, null, 2).slice(
 const busy = JSON.stringify({ error: { code: 503, message: "overloaded", status: "UNAVAILABLE" } });
 
 (async () => {
-  const browser = await chromium.launch({ executablePath: "/opt/pw-browsers/chromium" });
+  const browser = await chromium.launch(require("./browser-options"));
   const ctx = await browser.newContext({
     viewport: { width: 390, height: 900 },
     permissions: ["clipboard-read", "clipboard-write"],
@@ -77,7 +78,8 @@ const busy = JSON.stringify({ error: { code: 503, message: "overloaded", status:
   };
 
   const convert = async (page) => {
-    await page.setInputFiles(".drop input[type=file]", "speechlike.wav");
+    await openLegacy(page);
+    await page.setInputFiles(".legacy-production .drop input[type=file]", "speechlike.wav");
     await page.waitForSelector("h2:has-text('投稿素材が完成しました'), .error", { timeout: 300000 });
   };
 
@@ -108,7 +110,7 @@ const busy = JSON.stringify({ error: { code: 503, message: "overloaded", status:
     if (!err) fails.push("B: 通ってしまった");
     if (!/切れ|読めません|含まれていません/.test(err)) fails.push("B: 何が起きたか伝えていない");
     if (!err.includes("自動でもう一度試しました")) fails.push("B: 2回試したことを伝えていない");
-    if (!err.includes("変換済みMP3")) fails.push("B: 変換が無駄でないことを伝えていない");
+    if (!err.includes("準備済みの音声")) fails.push("B: 変換が無駄でないことを伝えていない");
     if (state.slimAsked !== 1) fails.push(`B: 減らした頼み方を何度もしている(${state.slimAsked})`);
     await page.close();
   }

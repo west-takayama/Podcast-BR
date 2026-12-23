@@ -1,3 +1,4 @@
+import SavedTranscriptImport from "./SavedTranscriptImport";
 import { useEffect, useMemo, useState } from "react";
 import { hitToClip, searchEpisodes, type Hit } from "../lib/search";
 import {
@@ -23,6 +24,7 @@ import {
 import type { PromptConfig } from "../lib/prompt";
 
 interface Props {
+  active?: boolean;
   onChooseTitle: (id: string, title: string) => void;
   onEditMeta: (id: string, patch: Partial<EpisodeRecord["meta"]>) => void;
   /** 過去回の出演者をあとから足す・直す。 */
@@ -31,10 +33,11 @@ interface Props {
   accentColor: string;
   /** 控えから設定を戻したときに、動いているアプリへ反映するため。 */
   onSettingsRestored: () => void;
-  /** カバー画像の注文文に使う。過去回でも同じように出せるようにするため。 */
+  /** 過去回をショート編集する際の番組設定。 */
   promptConfig: PromptConfig;
   apiKey: string;
   model: string;
+  captionModel?: string;
   onModelChanged: (model: string) => void;
 }
 
@@ -54,6 +57,7 @@ const fmtTime = (sec: number) =>
   `${Math.floor(sec / 60)}:${String(Math.floor(sec % 60)).padStart(2, "0")}`;
 
 export default function HistoryPanel({
+  active = true,
   onChooseTitle,
   onEditMeta,
   onCastEdit,
@@ -63,11 +67,12 @@ export default function HistoryPanel({
   promptConfig,
   apiKey,
   model,
+  captionModel,
   onModelChanged,
 }: Props) {
   const [records, setRecords] = useState<EpisodeRecord[] | null>(null);
   const [openId, setOpenId] = useState<string | null>(null);
-  const [audioUrls, setAudioUrls] = useState<Record<string, string>>({});
+  const [openAudioUrl, setOpenAudioUrl] = useState<{ blob: Blob; url: string }>();
   const [backupNote, setBackupNote] = useState("");
   const [backedUpAt, setBackedUpAt] = useState<number | null>(() => lastBackupAt());
   const [confirming, setConfirming] = useState<"all" | "audio" | null>(null);
@@ -89,20 +94,16 @@ export default function HistoryPanel({
     refresh();
   }, []);
 
-  // 開いた履歴の音声だけ Blob URL を作り、閉じる/離脱時に解放する
+  const openAudio = records?.find(record => record.id === openId)?.audio;
   useEffect(() => {
-    if (!openId || !records) return;
-    const record = records.find((r) => r.id === openId);
-    if (!record?.audio || audioUrls[openId]) return;
-    const url = URL.createObjectURL(record.audio);
-    setAudioUrls((prev) => ({ ...prev, [openId]: url }));
-  }, [openId, records, audioUrls]);
-
-  useEffect(() => {
-    return () => {
-      Object.values(audioUrls).forEach(URL.revokeObjectURL);
-    };
-  }, [audioUrls]);
+    if (!openAudio) {
+      setOpenAudioUrl(undefined);
+      return;
+    }
+    const url = URL.createObjectURL(openAudio);
+    setOpenAudioUrl({ blob: openAudio, url });
+    return () => URL.revokeObjectURL(url);
+  }, [openAudio]);
 
   // フックは早期 return より前に置く(React のフックの規則)
   const found = useMemo(
@@ -114,11 +115,6 @@ export default function HistoryPanel({
     setRemoving(null);
     await deleteEpisode(id);
     if (openId === id) setOpenId(null);
-    setAudioUrls((prev) => {
-      if (prev[id]) URL.revokeObjectURL(prev[id]);
-      const { [id]: _removed, ...rest } = prev;
-      return rest;
-    });
     refresh();
   };
 
@@ -169,12 +165,18 @@ export default function HistoryPanel({
     }
   };
 
+  const transcriptRegistration = <details className="card fold">
+    <summary>配信済み回を文字起こしから登録</summary>
+    <SavedTranscriptImport onRegistered={id => { setOpenId(id); void refresh(); }} />
+  </details>;
+
   // 履歴が空でも「控えを戻す」だけは出す。
   // 端末を替えた直後は必ず空で、**そのときこそ戻したい**
   if (records.length === 0) {
     return (
       <div className="card">
         <h2>履歴</h2>
+        {transcriptRegistration}
         <p className="muted">
           まだエピソードがありません。音声を処理すると自動で保存されます。
           <br />
@@ -215,6 +217,7 @@ export default function HistoryPanel({
     <>
       <div className="card">
         <h2>履歴({records.length}件)</h2>
+        {transcriptRegistration}
         <p className="muted">
           この端末にのみ保存されます。音声は直近5件まで保持し、それ以前は本文だけが残ります。
           {audioBytes > 0 && ` 現在 ${withAudio}件の音声で ${formatBytes(audioBytes)} を使用中。`}
@@ -243,8 +246,6 @@ export default function HistoryPanel({
                 onClick={async () => {
                   if (confirming === "audio") await dropAllAudio();
                   else await deleteAllEpisodes();
-                  Object.values(audioUrls).forEach(URL.revokeObjectURL);
-                  setAudioUrls({});
                   setOpenId(null);
                   setConfirming(null);
                   refresh();
@@ -401,6 +402,7 @@ export default function HistoryPanel({
             {isOpen && (
               <ResultView
                 meta={meta}
+                musicActive={active}
                 chosenTitle={r.chosenTitle}
                 onChooseTitle={(title) => {
                   onChooseTitle(r.id, title);
@@ -408,13 +410,21 @@ export default function HistoryPanel({
                     prev?.map((x) => (x.id === r.id ? { ...x, chosenTitle: title } : x)) ?? prev,
                   );
                 }}
-                audioUrl={audioUrls[r.id]}
-                fileName={r.fileName.replace(/\.wav$/i, ".mp3")}
+                audioUrl={openAudioUrl?.blob === r.audio ? openAudioUrl?.url : undefined}
+                shortsSource={r.audio}
+                shortsEpisodeId={r.id}
+                shortsSourceRevision={r.sourceRevision}
+                shortsTranscriptRevision={r.transcriptRevision}
+                shortsUploaded={r.uploaded}
+                shortsDuration={r.durationSec}
+                fileName={r.originalAudio ? r.fileName : r.fileName.replace(/\.[a-z0-9]+$/i, ".mp3")}
+                originalAudio={r.originalAudio}
                 showName={showName}
                 accentColor={accentColor}
                 promptConfig={promptConfig}
                 apiKey={apiKey}
                 model={model}
+                captionModel={captionModel}
                 onModelChanged={onModelChanged}
                 transcript={r.transcript}
                 onEdit={(patch) => {

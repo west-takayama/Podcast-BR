@@ -1,3 +1,4 @@
+const { openLegacy } = require("./legacy-production");
 // 控えの取り回しを確かめる。
 //
 //  A) 控えを取ったあとに手直しし、その古い控えを戻したとき、手直しは残るか
@@ -18,7 +19,7 @@ const META = {
 const MODELS = { models: [{ name: "models/gemini-3-flash", supportedGenerationMethods: ["generateContent"] }] };
 
 (async () => {
-  const browser = await chromium.launch({ executablePath: "/opt/pw-browsers/chromium" });
+  const browser = await chromium.launch(require("./browser-options"));
   const ctx = await browser.newContext({ viewport: { width: 390, height: 900 }, acceptDownloads: true });
   const page = await ctx.newPage();
   page.on("pageerror", (e) => console.log("PAGE ERROR:", e.message));
@@ -43,7 +44,7 @@ const MODELS = { models: [{ name: "models/gemini-3-flash", supportedGenerationMe
     await page.waitForTimeout(1200);
   }
   // 番組の設定を書き込む(手で書いた、作り直せない類いのもの)
-  const nameBox = page.locator("input[type=text]").first();
+  const nameBox = page.getByLabel(/番組名/);
   if (await nameBox.count()) await nameBox.fill("ブリッジラジオ");
   const areas = page.locator("textarea");
   if (await areas.count()) await areas.first().fill("30代2人の雑談番組。西武ライオンズの話が多い");
@@ -51,7 +52,8 @@ const MODELS = { models: [{ name: "models/gemini-3-flash", supportedGenerationMe
   await page.click("button:has-text('保存して閉じる')");
 
   console.log("=== 1回作って、控えを取る ===");
-  await page.setInputFiles(".drop input[type=file]", "speechlike.wav");
+  await openLegacy(page);
+  await page.setInputFiles(".legacy-production .drop input[type=file]", "speechlike.wav");
   await page.waitForSelector("h2:has-text('投稿素材が完成しました'), .error", { timeout: 300000 });
   if (await page.locator(".error").count()) throw new Error(await page.textContent(".error"));
 
@@ -123,7 +125,7 @@ const MODELS = { models: [{ name: "models/gemini-3-flash", supportedGenerationMe
   console.log("  読み込みの結果:", note2.replace(/\s+/g, " ").slice(0, 90));
   await p2.click("nav button:has-text('設定')");
   await p2.waitForTimeout(800);
-  const name2 = await p2.locator("input[type=text]").first().inputValue().catch(() => "");
+  const name2 = await p2.getByLabel(/番組名/).inputValue().catch(() => "");
   const ctx2 = await p2.locator("textarea").first().inputValue().catch(() => "");
   const key2 = await p2.locator("input[type=password]").first().inputValue().catch(() => "");
   console.log("  戻った番組名:", name2 || "(空)");

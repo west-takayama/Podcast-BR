@@ -1,3 +1,6 @@
+import { measureStage, recordTiming } from "../timing";
+import { samplesOnSourceClock } from "../audio/sourceClock";
+import { detectActivity, displayCueAt, type DisplayCue } from "./captionAlignment";
 // 切り抜きの縦型動画を端末内で書き出す。
 //
 // ポッドキャストが伸びない一番の理由は「聴くまで中身が分からない」こと。
@@ -13,8 +16,8 @@
 import {
   ALL_FORMATS,
   VideoSampleSink,
+  type VideoSample,
   AudioBufferSource,
-  AudioSampleSink,
   BlobSource,
   BufferTarget,
   CanvasSource,
@@ -26,6 +29,9 @@ import {
   getFirstEncodableAudioCodec,
   getFirstEncodableVideoCodec,
 } from "mediabunny";
+import { chooseClipCapability, type ClipCapability } from "./capability";
+export type { ClipCapability } from "./capability";
+import { retroVideo, snsVideo, shortHeight, type ShortResolution } from "./profiles";
 import type { TranscriptSegment } from "../gemini";
 import { parseTimestamp } from "../id3";
 import { wrapJapanese } from "../image";
@@ -33,69 +39,55 @@ import { wrapJapanese } from "../image";
 /** 縦型ショートの標準寸法。TikTok / Reels / Shorts すべてこれで通る。 */
 export const CLIP_WIDTH = 1080;
 export const CLIP_HEIGHT = 1920;
-const FPS = 30;
+function clipProfile(resolution: ShortResolution) {
+  return resolution === "sns" ? snsVideo.short : resolution === 360 ? retroVideo.short
+    : { width: resolution, height: shortHeight(resolution), fps: 30, bitrate: QUALITY_HIGH };
+}
+const CLIP_AUDIO_RATE = 48_000;
+const CLIP_AUDIO_BITRATE = 128_000;
 
 const FONT_STACK = `-apple-system, BlinkMacSystemFont, "Hiragino Sans", "Noto Sans JP", sans-serif`;
 
 export interface ClipOptions {
-  /**
-   * 音声の入り口。MP3(音声だけの回)か、動画ファイルそのもの。
-   * 動画を渡した場合は、その映像を切り出して縦型に収める。
-   */
-  mp3?: ArrayBuffer;
-  /** 動画から作る場合の元ファイル。映像と音声の両方をここから取る。 */
-  videoFile?: Blob;
+  /** The selected recording is the sole source of audio. */
+  recording: Blob;
+  /** Draw frames from that same recording when it is a decodable video. */
+  useVideo?: boolean;
+  logo?: CanvasImageSource;
   startSec: number;
   endSec: number;
   /** 画面上部に大きく出す見出し。 */
   hook: string;
+  episodeNumber?: string;
   showName: string;
   accent: string;
   /** 背景に敷く画像(取り込んだ写真)。無ければ暗い単色。 */
   background?: CanvasImageSource & { width: number; height: number };
-  /** 字幕。区間に重なるものだけ使う。 */
-  transcript?: TranscriptSegment[] | null;
+  /** Already aligned to the clip clock by the shared editor. */
+  captionCues?: DisplayCue[];
   onProgress?: (fraction: number) => void;
   /** 映像が端末で復号できず、単色の背景で作ることになったときに呼ばれる。 */
   onVideoUnusable?: () => void;
   signal?: AbortSignal;
   /** 事前に調べたコーデック。省くとこの場で調べる。 */
   capability?: ClipCapability;
+  resolution?: ShortResolution;
 }
 
 /**
  * この端末で使えるコーデックを決める。
  *
- * H.264 + AAC の MP4 が第一希望。Instagram と TikTok はこれしか受け付けない。
- * ただし H.264 は特許の都合で載っていないブラウザがあるため(実際に
- * 手元の headless Chromium には無かった)、その場合は VP9 + Opus の WebM に
- * 落とす。WebM は YouTube には上げられるので、出せないよりはるかにましで、
- * 「この端末では無理です」とだけ言って終わるのは避けたい。
+ * SNS 投稿向けの H.264 + AAC を優先し、端末が対応しなければ WebM を選ぶ。
+ * 実際の書き出しと同じ解像度・ビットレート・音声サンプルレートで確認する。
  */
-export interface ClipCapability {
-  videoCodec: "avc" | "vp9" | "vp8";
-  audioCodec: "aac" | "opus";
-  container: "mp4" | "webm";
-  /** MP4 でないと投稿できない先があるため、UI で伝えるために持つ。 */
-  mp4: boolean;
-}
-
-export async function detectCapability(): Promise<ClipCapability | null> {
+export async function detectCapability(resolution: ShortResolution = "sns"): Promise<ClipCapability | null> {
   if (typeof VideoEncoder === "undefined" || typeof AudioEncoder === "undefined") return null;
   try {
-    const video = await getFirstEncodableVideoCodec(["avc", "vp9", "vp8"], {
-      width: CLIP_WIDTH,
-      height: CLIP_HEIGHT,
-    });
-    const audio = await getFirstEncodableAudioCodec(["aac", "opus"]);
-    if (!video || !audio) return null;
-    const mp4 = video === "avc" && audio === "aac";
-    return {
-      videoCodec: video as ClipCapability["videoCodec"],
-      audioCodec: audio as ClipCapability["audioCodec"],
-      container: mp4 ? "mp4" : "webm",
-      mp4,
-    };
+    const { width, height, bitrate } = clipProfile(resolution);
+    return await chooseClipCapability(
+      codecs => getFirstEncodableVideoCodec(codecs, { width, height, bitrate }),
+      codecs => getFirstEncodableAudioCodec(codecs, { sampleRate: CLIP_AUDIO_RATE, bitrate: CLIP_AUDIO_BITRATE }),
+    );
   } catch {
     return null;
   }
@@ -131,12 +123,15 @@ interface Caption {
   /** 消す時刻。声が止まったところで消えるようにする。 */
   endSec: number;
   text: string;
+  speaker?: string;
+  speakerColor?: string;
+  emphasis?: string[];
 }
 
-function toCaptions(transcript: TranscriptSegment[] | null | undefined): { atSec: number; text: string }[] {
+function toCaptions(transcript: TranscriptSegment[] | null | undefined) {
   if (!transcript) return [];
   return transcript
-    .map((s) => ({ atSec: (parseTimestamp(s.time) ?? -1) / 1000, text: s.text }))
+    .map((s) => ({ atSec: (parseTimestamp(s.time) ?? -1) / 1000, text: s.text, speaker: s.speaker, emphasis: s.emphasis }))
     .filter((c) => c.atSec >= 0 && c.text)
     .sort((a, b) => a.atSec - b.atSec);
 }
@@ -338,7 +333,7 @@ export function captionsForRange(
   const all = toCaptions(transcript);
 
   // 1行ずつに割る。AI の時刻は「だいたいこの辺」の手がかりとしてだけ持つ
-  const lines: { hint: number; text: string }[] = [];
+  const lines: { hint: number; text: string; speaker?: string; emphasis?: string[] }[] = [];
   for (let i = 0; i < all.length; i++) {
     const seg = all[i];
     const nextAt = all[i + 1]?.atSec ?? seg.atSec + 12;
@@ -348,7 +343,7 @@ export function captionsForRange(
     const span = Math.max(0.8, Math.min(nextAt - seg.atSec, chars / SPEECH_CHARS_PER_SEC));
     let cursor = seg.atSec;
     for (const piece of pieces) {
-      lines.push({ hint: cursor - startSec, text: piece });
+      lines.push({ hint: cursor - startSec, text: piece, speaker: seg.speaker, emphasis: seg.emphasis?.filter(word => piece.includes(word)) });
       cursor += (span * piece.length) / chars;
     }
   }
@@ -376,7 +371,8 @@ export function captionsForRange(
         ? startSec + speechEndAfter(flags, stepSec, at - startSec) + CAPTION_TAIL_SEC
         : Infinity;
     const end = Math.min(nextAt - 0.05, silence, at + CAPTION_MAX_SEC);
-    out.push({ atSec: at, endSec: Math.max(at + 0.4, end), text: lines[i].text });
+    const boundedEnd = Math.min(endSec, nextAt, Math.max(at + 0.4, end));
+    if (boundedEnd > at) out.push({ atSec: at, endSec: boundedEnd, text: lines[i].text, speaker: lines[i].speaker, emphasis: lines[i].emphasis });
   }
   return out;
 }
@@ -495,23 +491,29 @@ function drawBars(
  * 区間の音声だけをデコードする。
  * 60分ぶんを丸ごと展開するとスマホでは落ちるため、必要な秒数だけ取り出す。
  */
-async function decodeRange(
+async function decodeRecordingRange(
   input: Input,
   startSec: number,
   endSec: number,
+  signal?: AbortSignal,
 ): Promise<{ buffer: AudioBuffer; levels: Float32Array }> {
+  signal?.throwIfAborted();
   const track = await input.getPrimaryAudioTrack();
   if (!track) throw new Error("音声を読み取れませんでした");
 
-  const sink = new AudioSampleSink(track);
   const sampleRate = track.sampleRate;
   const channels = Math.min(2, track.numberOfChannels);
-  const frames = Math.ceil((endSec - startSec) * sampleRate);
-  const buffer = new AudioContext({ sampleRate }).createBuffer(channels, frames, sampleRate);
+  const originFrame = Math.round(startSec * sampleRate);
+  const frames = Math.max(1, Math.round(endSec * sampleRate) - originFrame);
+  const buffer = new AudioBuffer({ numberOfChannels: channels, length: frames, sampleRate });
   const planes = Array.from({ length: channels }, (_, c) => buffer.getChannelData(c));
 
-  for await (const sample of sink.samples(startSec, endSec)) {
-    const offset = Math.round((sample.timestamp - startSec) * sampleRate);
+  for await (const sample of samplesOnSourceClock(track, startSec, endSec, signal)) {
+    if (signal?.aborted) {
+      sample.close();
+      signal.throwIfAborted();
+    }
+    const offset = Math.round(sample.timestamp * sampleRate) - originFrame;
     const count = Math.min(sample.numberOfFrames, frames - offset);
     if (count <= 0) {
       sample.close();
@@ -546,29 +548,74 @@ async function decodeRange(
   return { buffer, levels };
 }
 
-/**
- * 区間の音声だけを MP3 にする。字幕を作らせるときの素材に使う。
- *
- * 全編を聴かせて「12:34 から 13:20 まで」と頼むと、AI はファイルの頭から
- * 数えることになり、後ろへ行くほど推定がずれる(実際に数秒ずれていた)。
- * その区間だけを渡せば AI は 0 から数えれば済むので、時刻がぐっと合う。
- * 32kbps モノラルなので、60秒でも 250KB ほどにしかならない。
- */
-export async function extractRangeMp3(
-  file: Blob,
-  startSec: number,
-  endSec: number,
-): Promise<ArrayBuffer> {
-  // エンコーダ(WASM)は重い。字幕を作るときだけ取りに行く
-  const { encodeMp3 } = await import("../audio/mp3");
-  const input = new Input({ formats: ALL_FORMATS, source: new BlobSource(file) });
-  const { buffer } = await decodeRange(input, startSec, endSec);
-  const mono = new Float32Array(buffer.length);
-  for (let c = 0; c < buffer.numberOfChannels; c++) {
-    const ch = buffer.getChannelData(c);
-    for (let i = 0; i < mono.length; i++) mono[i] += ch[i] / buffer.numberOfChannels;
+function pcmWav(buffer: AudioBuffer): ArrayBuffer {
+  const { numberOfChannels: channels, length, sampleRate } = buffer;
+  const bytes = new ArrayBuffer(44 + length * channels * 2);
+  const view = new DataView(bytes);
+  const ascii = (offset: number, value: string) => {
+    for (let i = 0; i < value.length; i++) view.setUint8(offset + i, value.charCodeAt(i));
+  };
+  ascii(0, "RIFF"); ascii(8, "WAVE"); ascii(12, "fmt "); ascii(36, "data");
+  view.setUint32(4, bytes.byteLength - 8, true);
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, channels, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * channels * 2, true);
+  view.setUint16(32, channels * 2, true);
+  view.setUint16(34, 16, true);
+  view.setUint32(40, bytes.byteLength - 44, true);
+  for (let c = 0; c < channels; c++) {
+    const plane = buffer.getChannelData(c);
+    for (let i = 0; i < length; i++) {
+      view.setInt16(44 + (i * channels + c) * 2, Math.round(Math.max(-1, Math.min(1, plane[i])) * 32767), true);
+    }
   }
-  return encodeMp3([mono], buffer.sampleRate, 32);
+  return bytes;
+}
+
+/** Use PCM for the short transcription excerpt so MP3 priming does not shift its clock. */
+export async function prepareCaptionAudio(file: Blob, startSec: number, endSec: number, signal?: AbortSignal) {
+  const input = new Input({ formats: ALL_FORMATS, source: new BlobSource(file) });
+  try {
+    const { buffer } = await measureStage("caption-audio-decode", () => decodeRecordingRange(input, startSec, endSec, signal));
+    const planes = Array.from({ length: buffer.numberOfChannels }, (_, c) => buffer.getChannelData(c));
+    const activity = detectActivity(planes, buffer.sampleRate);
+    const mono = new AudioBuffer({ length: buffer.length, sampleRate: buffer.sampleRate, numberOfChannels: 1 });
+    const monoSamples = mono.getChannelData(0);
+    const [left, right] = planes;
+    for (let i = 0; i < monoSamples.length; i++) {
+      const l = left[i];
+      const r = right?.[i] ?? l;
+      const mixed = (l + r) / 2;
+      // Opposite-polarity microphones can cancel in a simple stereo average.
+      monoSamples[i] = right && l * r < 0 && Math.abs(mixed) < Math.max(Math.abs(l), Math.abs(r)) * 0.2
+        ? (Math.abs(l) >= Math.abs(r) ? l : r)
+        : mixed;
+    }
+    if (mono.sampleRate === 16000) return { wav: pcmWav(mono), activity };
+    const context = new OfflineAudioContext(1, Math.ceil(mono.duration * 16000), 16000);
+    const source = context.createBufferSource();
+    source.buffer = mono;
+    source.connect(context.destination);
+    source.start();
+    const rendered = await context.startRendering();
+    signal?.throwIfAborted();
+    return { wav: pcmWav(rendered), activity };
+  } finally {
+    input.dispose();
+  }
+}
+
+/** The preview plays the same sample range as export without MP3 delay. */
+export async function createCaptionPreview(file: Blob, startSec: number, endSec: number): Promise<Blob> {
+  const input = new Input({ formats: ALL_FORMATS, source: new BlobSource(file) });
+  try {
+    const { buffer } = await decodeRecordingRange(input, startSec, endSec);
+    return new Blob([pcmWav(buffer)], { type: "audio/wav" });
+  } finally {
+    input.dispose();
+  }
 }
 
 /**
@@ -578,13 +625,38 @@ export async function extractRangeMp3(
  * MP4 の中身が VP9 だと、読めはするが再生できない、ということが起きる。
  * 書き出しの瞬間に分かるのでは遅いので、選んだ直後に確かめられるようにする。
  */
-export async function canUseVideo(file: Blob): Promise<boolean> {
+export async function inspectVideo(file: Blob): Promise<{ hasVideo: boolean; decodable: boolean }> {
+  const input = new Input({ formats: ALL_FORMATS, source: new BlobSource(file) });
   try {
-    const input = new Input({ formats: ALL_FORMATS, source: new BlobSource(file) });
     const track = await input.getPrimaryVideoTrack();
-    return track ? await track.canDecode() : false;
-  } catch {
-    return false;
+    return { hasVideo: !!track, decodable: track ? await track.canDecode().catch(() => false) : false };
+  } finally {
+    input.dispose();
+  }
+}
+
+/** Read container metadata without decoding or sending the stored episode. */
+export async function inspectClipSource(file: Blob): Promise<{ durationSec: number; hasVideo: boolean }> {
+  const input = new Input({ formats: ALL_FORMATS, source: new BlobSource(file) });
+  try {
+    const track = await input.getPrimaryAudioTrack();
+    if (!track || !(await track.canDecode())) throw new Error("音声を読み取れませんでした");
+    const durationSec = await track.computeDuration();
+    if (!(durationSec > 0) || !Number.isFinite(durationSec)) throw new Error("音声の長さを読み取れませんでした");
+    const video = await input.getPrimaryVideoTrack();
+    return { durationSec, hasVideo: !!video && await video.canDecode().catch(() => false) };
+  } finally {
+    input.dispose();
+  }
+}
+
+export async function captionActivityForRange(file: Blob, startSec: number, endSec: number, signal?: AbortSignal) {
+  const input = new Input({ formats: ALL_FORMATS, source: new BlobSource(file) });
+  try {
+    const { buffer } = await decodeRecordingRange(input, startSec, endSec, signal);
+    return detectActivity(Array.from({ length: buffer.numberOfChannels }, (_, ch) => buffer.getChannelData(ch)), buffer.sampleRate);
+  } finally {
+    input.dispose();
   }
 }
 
@@ -676,8 +748,6 @@ export async function renderCover(opts: {
       drawFrame(
         ctx,
         {
-          startSec: 0,
-          endSec: 1,
           hook: opts.hook,
           showName: opts.showName,
           accent: opts.accent,
@@ -718,16 +788,43 @@ interface Frame {
 }
 
 /** 1フレーム描く。区間内の経過秒 t を受け取る。 */
+type TextLayout = { size: number; font: string; lines: string[] };
+
+function fittedText(
+  ctx: CanvasRenderingContext2D, text: string, width: number, maxLines: number,
+  initialSize: number, cache?: Map<string, TextLayout>,
+): TextLayout {
+  const key = cache ? `${maxLines}:${text}` : "";
+  const cached = cache?.get(key);
+  if (cached) {
+    ctx.font = cached.font;
+    return cached;
+  }
+  let size = initialSize;
+  let lines: string[] = [];
+  let font = ctx.font;
+  for (let i = 0; i < 20; i++) {
+    font = `bold ${size}px ${FONT_STACK}`;
+    ctx.font = font;
+    lines = wrapJapanese(ctx, text, width);
+    if (lines.length <= maxLines) break;
+    size = Math.round(size * 0.92);
+  }
+  const layout = { size, font, lines };
+  cache?.set(key, layout);
+  return layout;
+}
+
 function drawFrame(
   ctx: CanvasRenderingContext2D,
-  opts: ClipOptions,
+  opts: Pick<ClipOptions, "accent" | "background" | "logo" | "showName" | "episodeNumber" | "hook">,
   captions: Caption[],
   levels: Float32Array,
   t: number,
   duration: number,
   frame?: Frame | null,
   /** 表紙として1枚だけ描くときは、波形と残り時間のバーを省く。 */
-  parts: { bars?: boolean; timeBar?: boolean } = {},
+  parts: { bars?: boolean; timeBar?: boolean; textLayouts?: Map<string, TextLayout> } = {},
 ): void {
   const W = CLIP_WIDTH;
   const H = CLIP_HEIGHT;
@@ -771,24 +868,22 @@ function drawFrame(
 
   // 番組名(小さく・字間を開けて)
   let y = H * 0.085;
+  if (opts.logo) {
+    const size = W * 0.075;
+    ctx.drawImage(opts.logo, pad, y, size, size);
+    y += size + W * 0.026;
+  }
   if (opts.showName) {
     const size = W * 0.03;
     ctx.font = `700 ${size}px ${FONT_STACK}`;
     ctx.fillStyle = accent;
-    ctx.fillText(opts.showName, pad, y);
+    ctx.fillText(opts.episodeNumber ? `${opts.showName}  ·  #${opts.episodeNumber}` : opts.showName, pad, y);
     y += size * 1.9;
   }
 
   // 見出し。最初の2秒で読ませたいので画面上部に置く
   if (opts.hook) {
-    let size = W * 0.082;
-    let lines: string[] = [];
-    for (let i = 0; i < 20; i++) {
-      ctx.font = `bold ${size}px ${FONT_STACK}`;
-      lines = wrapJapanese(ctx, opts.hook, W - pad * 2);
-      if (lines.length <= 3) break;
-      size = Math.round(size * 0.92);
-    }
+    const { size, lines } = fittedText(ctx, opts.hook, W - pad * 2, 3, W * 0.082, parts.textLayouts);
     // 明るい映像の上でも読めるよう、見出しにも縁取りを入れる
     ctx.lineWidth = size * 0.16;
     ctx.strokeStyle = "rgba(8, 8, 8, 0.8)";
@@ -802,19 +897,21 @@ function drawFrame(
   }
 
   // 字幕。いま話している行だけを出す(声が止まったら消える)
-  const current = captions.find((c) => c.atSec <= t && t < c.endSec);
+  const current = displayCueAt(captions, t);
   if (current) {
-    let size = W * 0.068;
-    let lines: string[] = [];
-    for (let i = 0; i < 20; i++) {
-      ctx.font = `bold ${size}px ${FONT_STACK}`;
-      lines = wrapJapanese(ctx, current.text, W - pad * 2);
-      if (lines.length <= 4) break;
-      size = Math.round(size * 0.92);
-    }
+    const { size, lines } = fittedText(ctx, current.text, W - pad * 2, 4, W * 0.068, parts.textLayouts);
     const lineHeight = size * 1.36;
     const blockTop = H * 0.63 - (lines.length * lineHeight) / 2;
     ctx.textAlign = "center";
+    if (current.speaker) {
+      ctx.font = `bold ${W * 0.035}px ${FONT_STACK}`;
+      ctx.fillStyle = current.speakerColor ?? accent;
+      ctx.strokeStyle = "rgba(8, 8, 8, 0.95)";
+      ctx.lineWidth = 5;
+      ctx.strokeText(current.speaker.slice(0, 24), W / 2, blockTop - lineHeight * 0.65);
+      ctx.fillText(current.speaker.slice(0, 24), W / 2, blockTop - lineHeight * 0.65);
+      ctx.font = `bold ${size}px ${FONT_STACK}`;
+    }
     for (let i = 0; i < lines.length; i++) {
       const ly = blockTop + i * lineHeight;
       // 背景がどんな写真でも読めるよう、縁取りしてから塗る
@@ -822,7 +919,7 @@ function drawFrame(
       ctx.strokeStyle = "rgba(8, 8, 8, 0.85)";
       ctx.lineJoin = "round";
       ctx.strokeText(lines[i], W / 2, ly);
-      ctx.fillStyle = "#ffffff";
+      ctx.fillStyle = current.emphasis?.some(word => lines[i].includes(word)) ? "#ffe680" : (current.speakerColor ?? "#ffffff");
       ctx.fillText(lines[i], W / 2, ly);
     }
     ctx.textAlign = "left";
@@ -841,107 +938,145 @@ function drawFrame(
 }
 
 /**
- * 縦型動画を書き出す。返り値は MP4 の Blob。
- *
- * 音声は AAC、映像は H.264。Instagram / TikTok / YouTube が
- * そのまま受け取れる組み合わせにしている。
+ * 縦型動画を H.264/AAC の MP4、または対応端末で WebM に書き出す。
  */
 export async function renderClip(opts: ClipOptions): Promise<Blob> {
   const { startSec, endSec, onProgress, signal } = opts;
-  const duration = Math.max(1, endSec - startSec);
+
 
   onProgress?.(0.02);
-  const source = opts.videoFile ?? new Blob([opts.mp3!], { type: "audio/mpeg" });
-  const input = new Input({ formats: ALL_FORMATS, source: new BlobSource(source) });
-  const { buffer, levels } = await decodeRange(input, startSec, endSec);
-  // 動画から作る場合は、その映像を背景として使う。
-  // ただし端末が復号できない形式のことがある(ブラウザの録画で作った
-  // MP4 の中身が VP9、など)。そこで丸ごと失敗させると、音声も字幕も
-  // 揃っているのに何も作れない。**映像だけ諦めて**単色の背景で作る。
-  const videoTrack = opts.videoFile ? await input.getPrimaryVideoTrack() : null;
-  const usableVideo = videoTrack ? await videoTrack.canDecode() : false;
-  if (videoTrack && !usableVideo) opts.onVideoUnusable?.();
-  const frameSink = usableVideo && videoTrack ? new VideoSampleSink(videoTrack) : null;
-  if (signal?.aborted) throw new DOMException("中止しました", "AbortError");
-  onProgress?.(0.25);
+  const input = new Input({ formats: ALL_FORMATS, source: new BlobSource(opts.recording) });
+  let output: Output | undefined;
+  let canvas: HTMLCanvasElement | undefined;
+  let reducedCanvas: HTMLCanvasElement | undefined;
+  let drawingMs = 0;
+  let encodingMs = 0;
+  let completed = false;
+  try {
+    const { buffer, levels } = await measureStage("video-audio-decode", () => decodeRecordingRange(input, startSec, endSec, signal));
+    const duration = buffer.duration;
+    // 動画から作る場合は、その映像を背景として使う。
+    // ただし端末が復号できない形式のことがある(ブラウザの録画で作った
+    // MP4 の中身が VP9、など)。そこで丸ごと失敗させると、音声も字幕も
+    // 揃っているのに何も作れない。**映像だけ諦めて**単色の背景で作る。
+    const videoTrack = opts.useVideo ? await input.getPrimaryVideoTrack() : null;
+    const usableVideo = videoTrack ? await videoTrack.canDecode() : false;
+    if (videoTrack && !usableVideo) opts.onVideoUnusable?.();
+    const frameSink = usableVideo && videoTrack ? new VideoSampleSink(videoTrack) : null;
+    if (signal?.aborted) throw new DOMException("中止しました", "AbortError");
+    onProgress?.(0.25);
 
-  const captions = captionsForRange(opts.transcript, startSec, endSec, levels).map((c) => ({
-    ...c,
-    atSec: c.atSec - startSec,
-    endSec: c.endSec - startSec,
-  }));
+    const captions = opts.captionCues ?? [];
+    const drawing = { textLayouts: new Map<string, TextLayout>() };
 
-  const canvas = document.createElement("canvas");
-  canvas.width = CLIP_WIDTH;
-  canvas.height = CLIP_HEIGHT;
-  const ctx = canvas.getContext("2d", { alpha: false });
-  if (!ctx) throw new Error("描画できませんでした");
-
-  const cap = opts.capability ?? (await detectCapability());
-  if (!cap) throw new Error("この端末では動画を書き出せません");
-  const output = new Output({
-    format: cap.mp4 ? new Mp4OutputFormat() : new WebMOutputFormat(),
-    target: new BufferTarget(),
-  });
-  const videoSource = new CanvasSource(canvas, { codec: cap.videoCodec, bitrate: QUALITY_HIGH });
-  const audioSource = new AudioBufferSource({ codec: cap.audioCodec, bitrate: 128e3 });
-  output.addVideoTrack(videoSource, { frameRate: FPS });
-  output.addAudioTrack(audioSource);
-  await output.start();
-
-  await audioSource.add(buffer);
-  audioSource.close();
-
-  const totalFrames = Math.round(duration * FPS);
-
-  if (frameSink) {
-    // 元動画のコマを1枚ずつ受け取りながら書き出す。
-    // samplesAtTimestamps は時刻が昇順なら各パケットを一度しかデコードしないので、
-    // 1コマずつ getSample を呼ぶより桁違いに速い。
-    const stamps = Array.from({ length: totalFrames }, (_, i) => startSec + i / FPS);
-    let i = 0;
-    let last: Frame | null = null;
-    for await (const sample of frameSink.samplesAtTimestamps(stamps)) {
-      if (signal?.aborted) {
-        sample?.close();
-        await output.cancel();
-        throw new DOMException("中止しました", "AbortError");
-      }
-      const t = i / FPS;
-      if (sample) {
-        last = {
-          width: sample.displayWidth,
-          height: sample.displayHeight,
-          image: sample.toCanvasImageSource(),
-        };
-        drawFrame(ctx, opts, captions, levels, t, duration, last);
-        sample.close();
-      } else {
-        // コマが取れない時刻は直前のコマを出す(黒落ちさせない)
-        drawFrame(ctx, opts, captions, levels, t, duration, last);
-      }
-      await videoSource.add(t, 1 / FPS);
-      if (i % 15 === 0) onProgress?.(0.25 + 0.7 * (i / totalFrames));
-      i++;
+    canvas = document.createElement("canvas");
+    const resolution = opts.resolution ?? "sns";
+    const { width, height, fps, bitrate } = clipProfile(resolution);
+    const reduced = resolution === "sns";
+    const drawFps = reduced ? retroVideo.short.fps : fps;
+    canvas.width = width;
+    canvas.height = height;
+    const outputCtx = canvas.getContext("2d", { alpha: false });
+    if (!outputCtx) throw new Error("描画できませんでした");
+    if (reduced) {
+      reducedCanvas = document.createElement("canvas");
+      reducedCanvas.width = retroVideo.short.width;
+      reducedCanvas.height = retroVideo.short.height;
+      outputCtx.imageSmoothingQuality = "low";
     }
-  } else {
-    for (let i = 0; i < totalFrames; i++) {
-      if (signal?.aborted) {
-        await output.cancel();
-        throw new DOMException("中止しました", "AbortError");
+    const ctx = reducedCanvas ? reducedCanvas.getContext("2d", { alpha: false }) : outputCtx;
+    if (!ctx) throw new Error("描画できませんでした");
+    const scale = (reducedCanvas?.width ?? width) / CLIP_WIDTH;
+    ctx.scale(scale, scale);
+
+    const cap = opts.capability ?? (await detectCapability(resolution));
+    if (!cap) throw new Error("この端末では動画を書き出せません");
+    output = new Output({
+      format: cap.mp4 ? new Mp4OutputFormat({ fastStart: "in-memory" }) : new WebMOutputFormat(),
+      target: new BufferTarget(),
+    });
+    const videoSource = new CanvasSource(canvas, { codec: cap.videoCodec, bitrate });
+    const audioSource = new AudioBufferSource({
+      codec: cap.audioCodec,
+      bitrate: CLIP_AUDIO_BITRATE,
+      transform: buffer.sampleRate === CLIP_AUDIO_RATE ? undefined : { sampleRate: CLIP_AUDIO_RATE },
+    });
+    output.addVideoTrack(videoSource, { frameRate: fps });
+    output.addAudioTrack(audioSource);
+    await output.start();
+
+    signal?.throwIfAborted();
+    await measureStage("video-audio-encode", () => audioSource.add(buffer));
+    signal?.throwIfAborted();
+    audioSource.close();
+
+    const totalFrames = Math.ceil(duration * fps - 1e-7);
+    const framesPerDraw = fps / drawFps;
+    const draws = Math.ceil(totalFrames / framesPerDraw);
+    const drawAndEncode = async (index: number, frame?: Frame | null) => {
+      signal?.throwIfAborted();
+      const first = index * framesPerDraw;
+      const drawStarted = performance.now();
+      drawFrame(ctx, opts, captions, levels, first / fps, duration, frame, drawing);
+      if (reducedCanvas) outputCtx.drawImage(reducedCanvas, 0, 0, width, height);
+      drawingMs += performance.now() - drawStarted;
+      const encodeStarted = performance.now();
+      try {
+        for (let i = first; i < Math.min(first + framesPerDraw, totalFrames); i++) {
+          signal?.throwIfAborted();
+          const t = i / fps;
+          await videoSource.add(t, Math.min(1 / fps, duration - t));
+        }
+      } finally {
+        encodingMs += performance.now() - encodeStarted;
       }
-      const t = i / FPS;
-      drawFrame(ctx, opts, captions, levels, t, duration);
-      await videoSource.add(t, 1 / FPS);
-      if (i % 15 === 0) onProgress?.(0.25 + 0.7 * (i / totalFrames));
+      if (index % 15 === 0) onProgress?.(0.25 + 0.7 * (index / draws));
+    };
+
+    if (frameSink) {
+      // Sample and draw only the frames the profile actually uses.
+      const firstVideoTime = await videoTrack!.getFirstTimestamp();
+      const stamps = Array.from({ length: draws }, (_, i) => Math.max(firstVideoTime, startSec + i / drawFps));
+      let i = 0;
+      let previous: VideoSample | null = null;
+      try {
+        for await (const sample of frameSink.samplesAtTimestamps(stamps)) {
+          if (sample && sample !== previous) {
+            previous?.close();
+            previous = sample;
+          }
+          const frame = previous ? {
+            width: previous.displayWidth,
+            height: previous.displayHeight,
+            image: previous.toCanvasImageSource(),
+          } : null;
+          await drawAndEncode(i++, frame);
+        }
+      } finally {
+        previous?.close();
+      }
+    } else {
+      for (let i = 0; i < draws; i++) await drawAndEncode(i);
     }
+    await measureStage("video-finalize", async () => {
+      videoSource.close();
+      await output!.finalize();
+    });
+    onProgress?.(1);
+
+    const bytes = (output.target as BufferTarget).buffer;
+    if (!bytes) throw new Error("動画を書き出せませんでした");
+    return await measureStage("video-blob", async () => {
+      const blob = new Blob([bytes], { type: cap.mp4 ? "video/mp4" : "video/webm" });
+      completed = true;
+      return blob;
+    });
+  } finally {
+    recordTiming("video-draw", drawingMs, completed);
+    recordTiming("video-encode", encodingMs, completed);
+    input.dispose();
+    if (output?.state === "started") await output.cancel().catch(() => {});
+    if (canvas) canvas.width = canvas.height = 1;
+    if (reducedCanvas) reducedCanvas.width = reducedCanvas.height = 1;
   }
-  videoSource.close();
-
-  await output.finalize();
-  onProgress?.(1);
-
-  const bytes = (output.target as BufferTarget).buffer;
-  if (!bytes) throw new Error("動画を書き出せませんでした");
-  return new Blob([bytes], { type: cap.mp4 ? "video/mp4" : "video/webm" });
 }

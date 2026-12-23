@@ -68,7 +68,7 @@ interface Request {
    * "ai" にすると、AI に聴かせる音声だけを1パスで作る。
    * 「ショート」ページのように配信用 MP3 が要らない場面のためのもの。
    */
-  purpose?: "publish" | "ai" | "measure";
+  purpose?: "publish" | "ai" | "measure" | "mp3-only";
 }
 
 /**
@@ -187,7 +187,7 @@ export { BANDS as TONE_BANDS };
  * ラウドネスもリミッターも配信用 MP3 も捨てるだけなので、丸ごと省く。
  */
 async function runAiOnly(file: File, dsp: DspOptions): Promise<void> {
-  const reader = await openAudio(file, BLOCK_SECONDS);
+  const reader = await openAudio(file, BLOCK_SECONDS, true);
   if (!(reader.durationSec > 0)) throw new Error("音声データが空です");
   const sampleRate = reader.sampleRate;
   const numChannels = reader.numChannels;
@@ -278,6 +278,14 @@ self.onmessage = async (e: MessageEvent<Request>) => {
 
     // AI に聴かせるだけなら、測るための読み直しも配信用 MP3 も要らない
     if (purpose === "ai") return await runAiOnly(file, dsp);
+    if (purpose === "mp3-only") {
+      const reader = await openAudio(file, BLOCK_SECONDS, true);
+      const stream = new Mp3Stream(Math.min(2, reader.numChannels), reader.sampleRate, bitrate);
+      await reader.read((channels, length) => stream.write(channels.slice(0, 2), length));
+      const mp3 = await stream.finish();
+      self.postMessage({ type: "done", mp3 }, [mp3]);
+      return;
+    }
 
     // 音量を測るだけ。変換の前に「どれだけ合わせるか」を見せるために使う
     if (purpose === "measure") {

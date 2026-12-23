@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<base href="/">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CONNECT Drive 開発試験</title>
+<style>
+body{max-width:40rem;margin:1.25rem auto;padding:0 1rem;font:1rem/1.6 system-ui} label,summary{display:block;margin:.8rem 0}
+button,input{max-width:100%;font:inherit} pre{white-space:pre-wrap;overflow-wrap:anywhere} fieldset{margin:1rem 0}
+</style>
+<h1>CONNECT Drive</h1>
+<p>端末IDを本部に伝え、承認済みの指示をGoogle Driveから選びます。</p>
+<output id="executor"></output>
+<details id="google-settings">
+  <summary>Google接続設定</summary>
+  <p>同じSafariで保存済みの設定は自動で読み込みます。</p>
+  <fieldset id="settings-fields">
+  <label>OAuthクライアントID <input id="clientId" autocapitalize="none" autocomplete="off" spellcheck="false"></label>
+  <label>Google Cloudプロジェクト番号 <input id="project" inputmode="numeric" autocomplete="off"></label>
+  <label>Picker用ブラウザ制限キー <input id="pickerKey" type="password" autocomplete="off"></label>
+  <button id="save-config" type="button">設定を保存</button>
+  <button id="session-config" type="button" hidden>保存せずこの画面だけで使う</button>
+  <p id="config-status" role="status"></p>
+  </fieldset>
+</details>
+<p id="connect-reason" role="status"></p>
+<fieldset id="actions">
+  <button id="connect" type="button" disabled>Googleに接続</button>
+  <button id="retry-libraries" type="button" hidden>読み込みを再試行</button>
+  <button id="folder" type="button" disabled>CONNECTフォルダを指定</button>
+  <button id="refresh-jobs" type="button" disabled>指示一覧を更新</button>
+  <label>承認済み制作指示 <select id="jobs" disabled><option value="">指示を選択</option></select></label>
+  <button id="grant-source" type="button" hidden>PickerでこのDrive音源を許可</button>
+  <button id="instruction" type="button" disabled>指示を選ぶ</button>
+  <pre id="summary"></pre>
+  <label>指示に指定された配信音源のMP3・WAV <input id="source" type="file" accept=".mp3,.wav"></label>
+  <button id="execute" type="button" disabled>内容を確認して制作・Drive保存</button>
+</fieldset>
+<button id="cancel" type="button" disabled>中断</button>
+<p id="status" role="status"></p>
+<a id="result" hidden target="_blank" rel="noopener noreferrer">Driveの結果を確認する</a>
+<script type="module" src="/scripts/connect-drive/runner.ts"></script>
+</html>

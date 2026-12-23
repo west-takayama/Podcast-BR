@@ -1,3 +1,4 @@
+const { openLegacy } = require("./legacy-production");
 // 画面のパトロール。全部のタブを開いて、押せるものを押して、
 // 例外・console.error・React の警告が出ないかを見る。
 //
@@ -24,7 +25,7 @@ const TOPICS = {
 const MODELS = { models: [{ name: "models/gemini-3-flash", supportedGenerationMethods: ["generateContent"] }] };
 
 (async () => {
-  const browser = await chromium.launch({ executablePath: "/opt/pw-browsers/chromium" });
+  const browser = await chromium.launch(require("./browser-options"));
   const ctx = await browser.newContext({ viewport: { width: 390, height: 900 } });
   const page = await ctx.newPage();
   const problems = [];
@@ -73,7 +74,8 @@ const MODELS = { models: [{ name: "models/gemini-3-flash", supportedGenerationMe
   }
 
   console.log("=== 1) 変換して結果画面まで ===");
-  await page.setInputFiles(".drop input[type=file]", "speechlike.wav");
+  await openLegacy(page);
+  await page.setInputFiles(".legacy-production .drop input[type=file]", "speechlike.wav");
   await page.waitForSelector("h2:has-text('投稿素材が完成しました'), .error", { timeout: 300000 });
   if (await page.locator(".error").count())
     note("結果", (await page.textContent(".error")).slice(0, 120));
@@ -141,6 +143,7 @@ const MODELS = { models: [{ name: "models/gemini-3-flash", supportedGenerationMe
   await page.locator("nav button, .tabs button").filter({ hasText: "作成" }).first().click();
   await page.waitForTimeout(600);
   // 決めたお題は「これから録る」画面に出る。結果を見ている最中には出ない
+  await openLegacy(page);
   const next = page.locator("button:has-text('次のエピソードを処理する')");
   if (await next.count()) { await next.click(); await page.waitForTimeout(600); }
   const carried = await page.locator("body").innerText();
@@ -150,14 +153,14 @@ const MODELS = { models: [{ name: "models/gemini-3-flash", supportedGenerationMe
   console.log("\n=== 5) 設定の往復 ===");
   await page.locator("nav button, .tabs button").filter({ hasText: "設定" }).first().click();
   await page.waitForTimeout(500);
-  const nameBox = page.locator("input[type=text]").first();
+  const nameBox = page.getByLabel(/番組名/);
   await nameBox.fill("巡回ラジオ");
   await page.waitForTimeout(300);
   await page.reload();
   await page.waitForTimeout(900);
   await page.locator("nav button, .tabs button").filter({ hasText: "設定" }).first().click();
   await page.waitForTimeout(600);
-  const kept = await page.locator("input[type=text]").first().inputValue();
+  const kept = await page.getByLabel(/番組名/).inputValue();
   console.log("  番組名が残ったか:", kept || "(空)");
   if (kept !== "巡回ラジオ") note("設定", `番組名が残っていない(${kept})`);
 
@@ -169,7 +172,7 @@ const MODELS = { models: [{ name: "models/gemini-3-flash", supportedGenerationMe
     await page.waitForTimeout(1200);
     const has = await page.locator(".card").filter({ hasText: "カバー画像の注文文" }).count();
     console.log("  過去回にカバーの注文文:", has ? "出る" : "出ない");
-    if (!has) note("履歴", "過去回にカバーの注文文が出ない");
+    if (has) note("履歴", "廃止したカバー注文文が出ている");
     const titles = await page.locator(".title-option").count();
     console.log("  タイトル案:", titles, "件");
   } else {

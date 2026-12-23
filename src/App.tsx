@@ -1,4 +1,7 @@
-import { Suspense, lazy, useEffect, useRef, useState } from "react";
+import { BudgetNotice } from "./modules/budget/BudgetNotice";
+import { restoreProductionSession, saveProductionSource, selectOriginal, type ProductionSession } from "./core/productionSession";
+import { createProductionAsset } from "./core/productionAsset";
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import {
   generateEpisodeMeta,
   generateTranscript,
@@ -26,6 +29,7 @@ import { estimateRemainingMs, overallProgress, type Stage } from "./lib/progress
 import { castLine } from "./lib/cast";
 import { clearPlan, loadPlan, planAsText, type Plan } from "./lib/plan";
 import { noteError } from "./lib/errorLog";
+import { measureStage, recordTiming } from "./lib/timing";
 import type { Finding } from "./lib/audio/diagnostics";
 import type { AudioReport } from "./lib/audio/report";
 import type { TrackInfo } from "./lib/encoder.worker";
@@ -39,6 +43,8 @@ import ProgressPanel from "./components/ProgressPanel";
 // 設定は、キーを入れていない人が**最初に見る画面**。ここだけは遅延させない。
 // 分けると「読み込み中…」が一瞬挟まる。大きさも 3.6kB(gzip)しかない
 import SettingsPanel from "./components/SettingsPanel";
+import DriveSettings from "./components/DriveSettings";
+import { DriveConnectionProvider } from "./components/DriveConnection";
 
 // 画面ごとに分けて、開いたときに読む。
 //
@@ -46,9 +52,15 @@ import SettingsPanel from "./components/SettingsPanel";
 // キャッシュから出しているときでも、この時間は毎回かかる。
 // 最初に要るのは「音声を選ぶ」ところだけで、残りは押されてからで間に合う。
 const ResultView = lazy(() => import("./components/ResultView"));
+const AudioPanel = lazy(() => import("./modules/audio/AudioPanel"));
 const HistoryPanel = lazy(() => import("./components/HistoryPanel"));
 const InsightsPanel = lazy(() => import("./components/InsightsPanel"));
 const ShortsPanel = lazy(() => import("./components/ShortsPanel"));
+const PodcastPanel = lazy(() => import("./modules/publisher/podcast/PodcastPanel"));
+const PublisherPanel = lazy(() => import("./modules/publisher/PublisherPanel"));
+const FeaturePanel = lazy(() => import("./modules/video/FeaturePanel"));
+const BudgetPanel = lazy(() => import("./modules/budget/BudgetPanel"));
+const AnalyticsPanel = lazy(() => import("./modules/analytics/AnalyticsPanel"));
 const TrackPicker = lazy(() => import("./components/TrackPicker"));
 
 /** 読み込み中の置き場所。一瞬で終わるので、飛び跳ねない高さだけ確保する。 */
@@ -56,14 +68,46 @@ function Loading() {
   return <div className="card muted">読み込み中…</div>;
 }
 
-type Tab = "create" | "shorts" | "next" | "history" | "settings";
+type Tab = "audio" | "create" | "legacy" | "next" | "history" | "settings" | "budget" | "publisher" | "podcast" | "analytics" | "feature";
 type Phase = "idle" | "running" | "done";
 
 export type { AudioReport };
 
 export default function App() {
+  const [production, setProduction] = useState<ProductionSession>();
+  const productionRef = useRef<ProductionSession>();
+  const [productionError, setProductionError] = useState("");
+  const sourceWrites = useRef(Promise.resolve());
+  useEffect(() => {
+    let active = true;
+    void restoreProductionSession().then(saved => {
+      if (active && !productionRef.current && saved) {
+        productionRef.current = saved;
+        setProduction(saved);
+      }
+    }).catch(() => { if (active) setProductionError("端末に保存した制作を読み出せませんでした。"); });
+    return () => { active = false; };
+  }, []);
+
+  const changeProductionSource = (file: File, role: "original" | "edited") => {
+    const current = productionRef.current;
+    const next = role === "original" ? selectOriginal(current, file)
+      : { ...current, id: current?.id ?? crypto.randomUUID(), edited: createProductionAsset(file) };
+    if (next !== current) {
+      productionRef.current = next;
+      setProduction(next);
+      setProductionError("");
+      sourceWrites.current = sourceWrites.current.then(() => saveProductionSource(next, role)).catch(() => {
+        setProductionError("素材を端末に保存できませんでした。この画面が開いている間は制作を続けられます。");
+      });
+    }
+    return { session: next, saved: sourceWrites.current };
+  };
   const [settings, setSettings] = useState<Settings>(loadSettings);
+  const [driveSetupShortcut, setDriveSetupShortcut] = useState(false);
+  const [settingsReturnTab, setSettingsReturnTab] = useState<Tab>("create");
   const [tab, setTab] = useState<Tab>(() => (loadSettings().apiKey ? "create" : "settings"));
+  const [studioVisited, setStudioVisited] = useState(false);
   const [phase, setPhase] = useState<Phase>("idle");
   const [stage, setStage] = useState<Stage>("analyze");
   const [overall, setOverall] = useState(0);
@@ -73,6 +117,7 @@ export default function App() {
   const [meta, setMeta] = useState<EpisodeMeta | null>(null);
   const [episodeId, setEpisodeId] = useState("");
   const [chosenTitle, setChosenTitle] = useState("");
+  const [shortsSource, setShortsSource] = useState<Blob>();
   const [mp3Url, setMp3Url] = useState("");
   const [fileInfo, setFileInfo] = useState("");
   const [outputName, setOutputName] = useState("episode.mp3");
@@ -99,7 +144,9 @@ export default function App() {
   // 生成が失敗しても変換をやり直さずに済むよう、変換結果を保持しておく。
   // 60分の回では変換だけで数分かかるため、レート制限のたびに捨てるのは損が大きい。
   const convertedRef = useRef<{
+    episodeId: string;
     mp3: ArrayBuffer;
+    originalAudio?: Blob;
     aiMp3: ArrayBuffer;
     durationSec: number;
     removedSec: number;
@@ -107,9 +154,11 @@ export default function App() {
     fileName: string;
   } | null>(null);
   const workerRef = useRef<Worker | null>(null);
+  const cancelConversionRef = useRef<(() => void) | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const mp3UrlRef = useRef("");
   const startedAtRef = useRef(0);
+  const resultReadyAtRef = useRef(0);
   const wakeLockRef = useRef(new ScreenWakeLock());
   // 残り時間がちらつかないよう、指数移動平均でならしてから表示する
   const smoothedRemainingRef = useRef<number | null>(null);
@@ -117,6 +166,12 @@ export default function App() {
   useEffect(() => {
     saveSettings(settings);
   }, [settings]);
+
+  const onResultDisplayed = useCallback(() => {
+    if (!resultReadyAtRef.current) return;
+    recordTiming("result-display", performance.now() - resultReadyAtRef.current, true);
+    resultReadyAtRef.current = 0;
+  }, []);
 
   useEffect(() => {
     applyAccent(settings.accentColor);
@@ -142,7 +197,8 @@ export default function App() {
 
   // お題は別のタブで決める。作成画面に戻ってきた時点で拾い直す
   useEffect(() => {
-    if (tab === "create") setPlan(loadPlan());
+    if (tab === "create") setStudioVisited(true);
+    if (tab === "create" || tab === "legacy") setPlan(loadPlan());
   }, [tab]);
 
   // Service Worker が新しい版を用意したら知らせる(切り替えは利用者の操作で)
@@ -176,6 +232,7 @@ export default function App() {
   useEffect(() => {
     const wakeLock = wakeLockRef.current;
     return () => {
+      cancelConversionRef.current?.();
       workerRef.current?.terminate();
       abortRef.current?.abort();
       void wakeLock.stop();
@@ -213,6 +270,7 @@ export default function App() {
     setPhase("idle");
     setError("");
     setMeta(null);
+    resultReadyAtRef.current = 0;
     setOverall(0);
     setRemainingMs(null);
     smoothedRemainingRef.current = null;
@@ -227,6 +285,7 @@ export default function App() {
     convertedRef.current = null;
     if (mp3Url) URL.revokeObjectURL(mp3Url);
     setMp3Url("");
+    setShortsSource(undefined);
     // 次の回に進む/やめる時点で、中断復帰用の控えは意味を失う
     setPending(null);
     void clearPending().catch(() => {});
@@ -235,6 +294,8 @@ export default function App() {
   };
 
   const cancel = () => {
+    cancelConversionRef.current?.();
+    cancelConversionRef.current = null;
     workerRef.current?.terminate();
     workerRef.current = null;
     abortRef.current?.abort();
@@ -311,10 +372,10 @@ export default function App() {
    */
   const retagMp3 = async (nextMeta: EpisodeMeta, title: string, busy: string) => {
     const converted = convertedRef.current;
-    if (!converted) return;
+    if (!converted || converted.originalAudio) return;
     setBusyText(busy);
     try {
-      const blob = await buildTaggedMp3(
+      const blob = converted.originalAudio ?? await buildTaggedMp3(
         converted.mp3,
         nextMeta,
         title,
@@ -324,7 +385,7 @@ export default function App() {
         if (prev) URL.revokeObjectURL(prev);
         return URL.createObjectURL(blob);
       });
-      if (episodeId) await updateEpisode(episodeId, { audio: blob });
+      if (episodeId) await updateEpisode(episodeId, { audio: blob }, true);
     } catch {
       // 付け直しに失敗しても、元の MP3 はそのまま使える
     } finally {
@@ -355,6 +416,7 @@ export default function App() {
       const controller = new AbortController();
       abortRef.current = controller;
       const raw = await generateEpisodeMeta({
+        episodeId,
         apiKey: settings.apiKey,
         model: settings.model,
         audio: uploaded!,
@@ -395,6 +457,7 @@ export default function App() {
       const controller = new AbortController();
       abortRef.current = controller;
       const segments = await generateTranscript({
+        episodeId,
         apiKey: settings.apiKey,
         model: settings.model,
         audio: uploaded!,
@@ -403,9 +466,11 @@ export default function App() {
         onModelChanged: (m) => setSettings((s) => ({ ...s, model: m })),
         signal: controller.signal,
       });
-      abortRef.current = null;
+      controller.signal.throwIfAborted();
+      if (episodeId) await updateEpisode(episodeId, { transcript: segments });
+      controller.signal.throwIfAborted();
+      if (abortRef.current === controller) abortRef.current = null;
       setTranscript(segments);
-      if (episodeId) updateEpisode(episodeId, { transcript: segments });
     } catch (err) {
       if (!(err instanceof DOMException && err.name === "AbortError")) {
         setError(noteError("書き起こし", err, settings.model));
@@ -420,10 +485,7 @@ export default function App() {
     id: string,
     patch: Partial<EpisodeMeta>,
   ): Promise<void> => {
-    const all = await listEpisodes();
-    const target = all.find((r) => r.id === id);
-    if (!target) return;
-    await updateEpisode(id, { meta: { ...target.meta, ...patch } });
+    await updateEpisode(id, current => ({ meta: { ...current.meta, ...patch } }));
   };
 
   /** 編集した本文を履歴に残す。投稿前の手直しを次回以降も参照できるようにする。 */
@@ -454,6 +516,7 @@ export default function App() {
       return;
     }
     reset();
+    const original = files.length === 1;
     setPhase("running");
     setStage("analyze");
     startedAtRef.current = Date.now();
@@ -463,11 +526,11 @@ export default function App() {
         ? `${files.length}トラック(${totalMb.toFixed(0)} MB)`
         : `${file.name}(${totalMb.toFixed(0)} MB)`,
     );
-    setOutputName(file.name.replace(/\.[a-z0-9]+$/i, "") + ".mp3");
+    setOutputName(original ? file.name : file.name.replace(/\.[a-z0-9]+$/i, "") + ".mp3");
     void wakeLockRef.current.start();
 
     try {
-      const result = await new Promise<{
+      const result = await measureStage("conversion", () => new Promise<{
         mp3: ArrayBuffer;
         aiMp3: ArrayBuffer;
         durationSec: number;
@@ -485,6 +548,7 @@ export default function App() {
         findings: Finding[];
         tracks?: TrackInfo[];
       }>((resolve, reject) => {
+        cancelConversionRef.current = () => reject(new DOMException("中止しました", "AbortError"));
         const worker = new Worker(new URL("./lib/encoder.worker.ts", import.meta.url), {
           type: "module",
         });
@@ -501,29 +565,34 @@ export default function App() {
         };
         worker.onerror = () => reject(new Error("変換処理でエラーが発生しました"));
         worker.postMessage({
+          purpose: original ? "ai" : undefined,
           file,
           files,
           manualDb,
           measured,
           matchTone,
-          dsp: settings.dsp,
+          dsp: original ? { ...settings.dsp, highPass: false } : settings.dsp,
           mono: settings.mono,
           bitrate: settings.bitrate,
         });
-      });
+      }));
+      cancelConversionRef.current = null;
       workerRef.current?.terminate();
       workerRef.current = null;
 
+      const id = crypto.randomUUID();
       convertedRef.current = {
-        mp3: result.mp3,
+        episodeId: id,
+        originalAudio: original ? file : undefined,
+        mp3: original ? new ArrayBuffer(0) : result.mp3,
         aiMp3: result.aiMp3,
         durationSec: result.durationSec,
-        removedSec: result.removedSec,
-        pauses: result.pauses,
+        removedSec: result.removedSec ?? 0,
+        pauses: result.pauses ?? [],
         fileName: file.name,
       };
 
-      const report: AudioReport = {
+      const report: AudioReport | null = original ? null : {
         tracks: result.tracks,
         sourceLufs: result.sourceLufs,
         outputLufs: result.outputLufs,
@@ -531,7 +600,7 @@ export default function App() {
         peakDbfs: result.peakDbfs,
         channels: result.channels,
         bitrate: settings.bitrate,
-        removedSec: result.removedSec,
+        removedSec: result.removedSec ?? 0,
         limitedSamples: result.limitedSamples,
         sampleRate: result.sampleRate,
         correctionDb: result.correctionDb,
@@ -541,21 +610,23 @@ export default function App() {
       setAudioReport(report);
 
       // 生成前でもダウンロードできるよう、まずタグ無しで出しておく
-      const publishBlob = new Blob([result.mp3], { type: "audio/mpeg" });
+      const publishBlob = original ? file : new Blob([result.mp3], { type: "audio/mpeg" });
       setMp3Url(URL.createObjectURL(publishBlob));
 
       // ここから先(送信・生成)で中断されても変換をやり直さずに済むよう、
       // 端末に置いておく。60分の回では変換だけで数分かかる。
-      const outName = file.name.replace(/\.[a-z0-9]+$/i, "") + ".mp3";
+      const outName = original ? file.name : file.name.replace(/\.[a-z0-9]+$/i, "") + ".mp3";
       const record = {
+        episodeId: id,
         createdAt: Date.now(),
         fileName: file.name,
         outputName: outName,
         fileInfo: `${file.name}(${(file.size / 1024 / 1024).toFixed(0)} MB)`,
         durationSec: result.durationSec,
-        removedSec: result.removedSec,
-        pauses: result.pauses,
+        removedSec: result.removedSec ?? 0,
+        pauses: result.pauses ?? [],
         mp3: publishBlob,
+        originalAudio: original,
         aiMp3: new Blob([result.aiMp3], { type: "audio/mpeg" }),
         report,
         cast: cast.trim() || undefined,
@@ -564,8 +635,11 @@ export default function App() {
       await savePending(record).catch(() => {});
 
       advance("upload", 0);
-      await runGeneration();
+      await runGeneration(null);
     } catch (err) {
+      workerRef.current?.terminate();
+      workerRef.current = null;
+      cancelConversionRef.current = null;
       void wakeLockRef.current.stop();
       if (err instanceof DOMException && err.name === "AbortError") return;
       setError(noteError("変換と生成", err, settings.model));
@@ -577,7 +651,7 @@ export default function App() {
    * 変換済みの音声から生成だけを行う。失敗しても変換をやり直さずに再試行できる。
    * すでにアップロード済みなら送信も省く。
    */
-  const runGeneration = async (already: UploadedAudio | null = uploaded) => {
+  const runGeneration = async (already: UploadedAudio | null = uploaded, episodeCast = cast) => {
     const converted = convertedRef.current;
     if (!converted) throw new Error("変換結果がありません。もう一度アップロードしてください。");
 
@@ -585,7 +659,9 @@ export default function App() {
       const controller = new AbortController();
       abortRef.current = controller;
       let uploadedAudio: UploadedAudio | null = already;
+      const id = converted.episodeId;
       const raw = await generateEpisodeMeta({
+        episodeId: id,
         apiKey: settings.apiKey,
         model: settings.model,
         mp3: converted.aiMp3,
@@ -595,7 +671,7 @@ export default function App() {
           pauses: converted.pauses,
           durationSec: converted.durationSec,
           previousTitles,
-          cast,
+          cast: episodeCast,
         },
         onStatus: (text) => {
           if (text.includes("生成中") || text.includes("モデル")) advance("generate", 0.15, text);
@@ -631,10 +707,9 @@ export default function App() {
 
       const title = generated.titles[0] ?? "";
 
-      // タイトルとチャプターが揃ってから ID3 タグを付ける。
-      // アートワークも埋め込むので、プレイヤーで番組として正しく表示される。
-      // 結果画面を出す前に差し替えないと、タグ無しの MP3 をダウンロードされうる。
-      const blob = await buildTaggedMp3(
+      // 通常制作は元音声をそのまま使い、タグやカバーの描画を待たない。
+      // 従来の合成結果だけタグ付けを維持する。
+      const blob = converted.originalAudio ?? await buildTaggedMp3(
         converted.mp3,
         generated,
         title,
@@ -645,12 +720,13 @@ export default function App() {
         return URL.createObjectURL(blob);
       });
 
+      setShortsSource(blob);
+      resultReadyAtRef.current = performance.now();
       setMeta(generated);
       setChosenTitle(title);
       setPhase("done");
       window.scrollTo({ top: 0 });
 
-      const id = crypto.randomUUID();
       setEpisodeId(id);
       // 履歴保存の失敗(容量不足など)で結果表示まで巻き添えにしない
       saveEpisode({
@@ -662,9 +738,10 @@ export default function App() {
         meta: generated,
         chosenTitle: title,
         audio: blob,
+        originalAudio: !!converted.originalAudio,
         uploaded: uploadedAudio ?? undefined,
         pauses: converted.pauses,
-        cast: cast.trim() || undefined,
+        cast: episodeCast.trim() || undefined,
       })
         .then(() => {
           // 履歴に入ったので、中断復帰用の控えは用済み
@@ -721,12 +798,16 @@ export default function App() {
     setAudioReport(saved.report);
     setUploaded(saved.uploaded ?? null);
     // 変換前に打ち込んだ出演者を戻す。打ち直させない
-    if (saved.cast) setCast(saved.cast);
+    setCast(saved.cast ?? "");
     void wakeLockRef.current.start();
 
     try {
+      const id = saved.episodeId ?? crypto.randomUUID();
+      if (!saved.episodeId) await patchPending({ episodeId: id }).catch(() => {});
       convertedRef.current = {
-        mp3: await saved.mp3.arrayBuffer(),
+        episodeId: id,
+        mp3: saved.originalAudio ? new ArrayBuffer(0) : await saved.mp3.arrayBuffer(),
+        originalAudio: saved.originalAudio ? saved.mp3 : undefined,
         aiMp3: await saved.aiMp3.arrayBuffer(),
         durationSec: saved.durationSec,
         removedSec: saved.removedSec,
@@ -739,7 +820,7 @@ export default function App() {
       });
       advance("upload", 0);
       // uploaded は setState 直後で反映されていないため、直接渡して送信を省く
-      await runGeneration(saved.uploaded ?? null);
+      await runGeneration(saved.uploaded ?? null, saved.cast ?? "");
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") return;
       setError(noteError("中断からの復帰", err, settings.model));
@@ -753,16 +834,20 @@ export default function App() {
     void clearPending().catch(() => {});
   };
 
+  const openSettings = (fromDrive = false) => {
+    if (tab !== "settings") setSettingsReturnTab(fromDrive ? tab : "create");
+    setDriveSetupShortcut(fromDrive);
+    setTab("settings");
+  };
+
   return (
-    <>
+    <DriveConnectionProvider openSettings={() => openSettings(true)}>
       <header>
-        <h1>🎙️ Podcast BR</h1>
+        <h1>🎙️ AI STUDIO 3.0</h1>
         <nav className="tabs">
-          <button className={tab === "create" ? "active" : ""} onClick={() => setTab("create")}>
+          <button className={tab === "audio" ? "active" : ""} onClick={() => setTab("audio")}>音声</button>
+          <button className={tab === "create" || tab === "legacy" ? "active" : ""} onClick={() => setTab("create")}>
             作成
-          </button>
-          <button className={tab === "shorts" ? "active" : ""} onClick={() => setTab("shorts")}>
-            ショート
           </button>
           <button className={tab === "next" ? "active" : ""} onClick={() => setTab("next")}>
             次の回
@@ -770,11 +855,18 @@ export default function App() {
           <button className={tab === "history" ? "active" : ""} onClick={() => setTab("history")}>
             履歴
           </button>
-          <button className={tab === "settings" ? "active" : ""} onClick={() => setTab("settings")}>
+          <button className={tab === "podcast" ? "active" : ""} onClick={() => setTab("podcast")}>本編配信</button>
+          <button className={tab === "feature" ? "active" : ""} onClick={() => setTab("feature")}>YouTube本編</button>
+          <button className={tab === "publisher" ? "active" : ""} onClick={() => setTab("publisher")}>投稿</button>
+          <button className={tab === "budget" ? "active" : ""} onClick={() => setTab("budget")}>予算</button>
+          <button className={tab === "analytics" ? "active" : ""} onClick={() => setTab("analytics")}>経営分析</button>
+          <button className={tab === "settings" ? "active" : ""} onClick={() => openSettings()}>
             設定
           </button>
         </nav>
       </header>
+
+      {tab !== "budget" && <BudgetNotice open={() => setTab("budget")} />}
 
       {applyUpdate && (
         <div className="update">
@@ -813,7 +905,7 @@ export default function App() {
               </button>
               {mp3Url && (
                 <a className="dl" href={mp3Url} download={outputName}>
-                  ⬇️ 変換済み MP3 をダウンロード
+                  ⬇️ 音声をダウンロード
                 </a>
               )}
             </>
@@ -822,16 +914,39 @@ export default function App() {
       )}
 
       <Suspense fallback={<Loading />}>
+      {tab === "budget" && <BudgetPanel />}
+      {tab === "analytics" && <AnalyticsPanel apiKey={settings.apiKey} model={settings.model} />}
+      {tab === "publisher" && <PublisherPanel />}
+      {tab === "feature" && <FeaturePanel key={production?.id} session={production} openAudio={() => setTab("audio")} />}
+      {tab === "podcast" && <PodcastPanel session={production} openAudio={() => setTab("audio")} />}
       {tab === "settings" && (
-        <SettingsPanel settings={settings} onChange={setSettings} onClose={() => setTab("create")} />
+        <>
+          <DriveSettings focusHeading={driveSetupShortcut} />
+          <SettingsPanel checkModels={!driveSetupShortcut} settings={settings} onChange={setSettings} onClose={() => setTab(settingsReturnTab)} />
+        </>
       )}
 
-      {tab === "shorts" && (
+      {productionError && (tab === "audio" || tab === "create") && <p role="status">{productionError}</p>}
+
+      {tab === "audio" && <AudioPanel original={production?.original} edited={production?.edited}
+        onImport={file => changeProductionSource(file, "edited")}
+        onCreate={() => setTab("create")} />}
+
+      {(tab === "create" || studioVisited) && <div hidden={tab !== "create"}>
         <ShortsPanel
+          active={tab === "create"}
+          production={production}
+          openFeature={() => setTab("feature")}
+          onProductionFile={file => changeProductionSource(file, "original")}
           settings={settings}
+          previousTitles={previousTitles}
           onModelChanged={(m) => setSettings((prev) => ({ ...prev, model: m }))}
         />
-      )}
+        <details className="card fold">
+          <summary>従来の制作・中断した回</summary>
+          <button type="button" onClick={() => setTab("legacy")}>従来の制作を開く</button>
+        </details>
+      </div>}
 
       {tab === "next" && (
         <InsightsPanel
@@ -840,8 +955,10 @@ export default function App() {
         />
       )}
 
-      {tab === "history" && (
+      {(tab === "history" || (tab === "settings" && settingsReturnTab === "history")) && (
+        <div hidden={tab !== "history"}>
         <HistoryPanel
+          active={tab === "history"}
           onChooseTitle={(id, title) => {
             updateEpisode(id, { chosenTitle: title });
           }}
@@ -863,12 +980,15 @@ export default function App() {
           promptConfig={settings.prompt}
           apiKey={settings.apiKey}
           model={settings.model}
+          captionModel={settings.captionModel}
           onModelChanged={(m) => setSettings((prev) => ({ ...prev, model: m }))}
         />
+        </div>
       )}
 
-      {tab === "create" && (
-        <>
+      {(tab === "legacy" || (tab === "settings" && settingsReturnTab === "legacy")) && (
+        <div className="legacy-production" hidden={tab !== "legacy"}>
+          <button type="button" onClick={() => setTab("create")}>素材選択に戻る</button>
           {/* 前回の変換が生き残っている場合。変換をやり直させないのが目的 */}
           {phase === "idle" && !meta && pending && (
             <div className="card resume">
@@ -897,7 +1017,7 @@ export default function App() {
                     href={pendingUrl}
                     download={pending.outputName}
                   >
-                    ⬇️ MP3 だけ取り出す
+                    ⬇️ 音声だけ取り出す
                   </a>
                 )}
                 <button onClick={discardPending}>破棄</button>
@@ -985,7 +1105,6 @@ export default function App() {
             <label className="drop card">
               <input
                 type="file"
-                multiple
                 accept="audio/*,.wav,.mp3,.m4a,.aac,.mp4,.ogg,.opus,.flac,.caf"
                 onChange={(e) => {
                   const picked = Array.from(e.target.files ?? []);
@@ -1001,12 +1120,22 @@ export default function App() {
               <p className="muted">
                 WAV / MP3 / M4A / AAC など。通話録音もそのまま使えます。
                 <br />
-                整音 → 変換 → タイトル・説明文の生成まで自動で進みます
+                AI用に軽量化 → タイトル・説明文を生成します。元音声は加工しません
                 <br />
-                <strong>人ごとに分かれている場合はまとめて選べます。</strong>
-                それぞれの音量を測って揃えてから1本にします
+                Geminiに送るのは32kbpsのモノラル音声だけです
               </p>
             </label>
+            <details className="card fold">
+              <summary>従来の複数トラック合成（任意）</summary>
+              <p className="muted">人ごとの録音を整音・合成して配信用MP3を作ります。通常の制作では不要です。</p>
+              <input aria-label="合成する音声" type="file" multiple accept="audio/*" style={{ minHeight: 44, maxWidth: "100%" }}
+                onChange={(e) => {
+                  const files = Array.from(e.target.files ?? []);
+                  e.target.value = "";
+                  if (files.length > 1) setPickingTracks(files);
+                  else if (files.length === 1) void handleFile(files[0]);
+                }} />
+            </details>
             </>
           )}
 
@@ -1025,6 +1154,8 @@ export default function App() {
             <>
               <ResultView
                 meta={meta}
+                musicActive={tab === "legacy"}
+                onDisplayed={onResultDisplayed}
                 chosenTitle={chosenTitle}
                 onChooseTitle={(title) => {
                   setChosenTitle(title);
@@ -1033,14 +1164,20 @@ export default function App() {
                   if (meta) void retagMp3(meta, title, "MP3 のタイトルを入れ直しています…");
                 }}
                 audioUrl={mp3Url}
+                shortsSource={shortsSource}
+                shortsEpisodeId={episodeId}
+                shortsUploaded={uploaded}
+                shortsDuration={convertedRef.current?.durationSec}
                 fileName={outputName}
                 showName={settings.prompt.showName}
                 accentColor={settings.accentColor}
                 promptConfig={settings.prompt}
                 apiKey={settings.apiKey}
                 model={settings.model}
+                captionModel={settings.captionModel}
                 onModelChanged={(m) => setSettings((prev) => ({ ...prev, model: m }))}
                 audioReport={audioReport}
+                originalAudio={!!convertedRef.current?.originalAudio}
                 chapterNote={chapterNote}
                 transcript={transcript}
                 canReuseAudio={isAudioUsable(uploaded)}
@@ -1061,9 +1198,9 @@ export default function App() {
               </button>
             </>
           )}
-        </>
+        </div>
       )}
       </Suspense>
-    </>
+    </DriveConnectionProvider>
   );
 }
