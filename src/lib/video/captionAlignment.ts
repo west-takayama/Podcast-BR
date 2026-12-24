@@ -12,6 +12,8 @@ export interface CaptionCue {
   needsReview: boolean;
   /** この発言の中にある声の切れ目。長い発言を何枚かに分けるときに使う。 */
   gaps?: SpeechSpan[];
+  /** 元の時刻が秒までしか無い（履歴の文字起こし）。 */
+  coarse?: boolean;
 }
 
 export interface SpeechSpan { startMs: number; endMs: number }

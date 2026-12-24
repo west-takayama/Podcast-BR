@@ -99,3 +99,27 @@ const music = alignCues([open("はい", 1000)], [{ startMs: 1000, endMs: 30_000 
 assert.ok(music[0].endMs! <= 4000, "音楽が続いても、短い返事を出し続けない");
 assert.equal(alignCues([open("はい", 1000)], [], 60_000)[0].endMs, 2200, "声の位置が分からなければ文字数から");
 console.log("caption pages and open-ended speech: OK");
+
+// 履歴の時刻は秒までで、少しずれている。区間の発言を順番どおりに、実際の声へ当てはめる
+const { settleStarts } = await import("../src/lib/video/captionStarts");
+const spokenRuns = [[120, 700], [1100, 2900], [3300, 4900], [5500, 7100], [7500, 9300], [9900, 10500]].map(([startMs, endMs]) => ({ startMs, endMs }));
+const rough = archivedCaptionCues([
+  { time: "00:02", text: "前の話", speaker: "B" },
+  { time: "00:10", text: "毎日、おなじベンチにすわっていました、しらないおじいさんと", speaker: "A" },
+  { time: "00:15", text: "それはいいはなしですね、おくさんはなんていいましたか", speaker: "B" },
+  { time: "00:19", text: "なにもいわない", speaker: "A" },
+  { time: "00:40", text: "後の話", speaker: "B" },
+], 10.4, 21.4, 60)!;
+assert.deepEqual(rough.map(cue => cue.startMs), [-400, 4600, 8600], "区間の少し手前の発言も候補に残す");
+const settled = settleStarts(rough, spokenRuns, 11_000);
+assert.deepEqual(settled.map(cue => cue.startMs), [120, 5500, 9900], "最初の一言が抜けず、声の始まりから出る");
+assert.deepEqual(settled.map(cue => cue.text), rough.map(cue => cue.text), "言葉は変えない");
+assert.ok(settled.every(cue => cue.needsReview && cue.coarse === undefined));
+// 声の位置が分からない録音では、切り捨てられた端数の分だけ直す
+assert.deepEqual(settleStarts(rough, [], 11_000).map(cue => cue.startMs), [100, 5100, 9100]);
+const exact = archivedCaptionCues(transcript, 12, 15, 40)!;
+assert.deepEqual(settleStarts(exact, [], 3000).map(cue => cue.startMs), [250], "ミリ秒まである時刻は動かさない");
+// 大半が区間の前に話し終わっている発言は出さない
+const tail = settleStarts([{ ...rough[1], startMs: -1400, coarse: undefined, text: "みじかいはなし" }, { ...rough[1], startMs: 1100, coarse: undefined, text: "それでやめたんですよ" }], spokenRuns.slice(1, 2), 3000);
+assert.deepEqual(tail.map(cue => cue.text), ["それでやめたんですよ"]);
+console.log("archived starts settle on the voice: OK");

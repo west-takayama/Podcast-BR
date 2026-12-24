@@ -4,13 +4,13 @@ const { mockGemini, nav, openStudio, pick, run, phone, scores } = require("./stu
 
 const clips = [
   { start: "00:00", end: "00:05", hook: "冒頭の候補", scores, why: "確認用", socialPost: "最初の投稿", hashtags: ["#冒頭"] },
-  { start: "00:05", end: "00:10", hook: "二番目の候補", scores, why: "確認用", socialPost: "二番目の投稿", hashtags: ["#二番目"] },
+  { start: "00:05", end: "00:10", hook: "二番目の候補", scores, why: "確認用", socialPost: "二番目の投稿です。".repeat(20), hashtags: ["#二番目"] },
 ];
 run(async (browser, port) => {
   const ctx = await browser.newContext(phone);
   const log = await mockGemini(ctx, {
     analysis: { clips, episodeFacts: ["テスト用の事実"], topics: [], summary: "" },
-    transcript: { segments: [{ time: "00:00.8", speaker: "A", text: "履歴の字幕その一" }, { time: "00:05.8", speaker: "B", text: "履歴の字幕その二" }, { time: "00:10.3", speaker: "A", text: "続きです" }] },
+    transcript: { segments: [{ time: "00:00", speaker: "A", text: "履歴の字幕その一" }, { time: "00:05", speaker: "B", text: "履歴の字幕その二" }, { time: "00:10", speaker: "A", text: "続きです" }] },
   });
   const { page, errors } = await openStudio(ctx, port);
   await pick(page);
@@ -24,6 +24,10 @@ run(async (browser, port) => {
   const checkExports = async () => {
     await page.getByRole("heading", { name: /書き出した動画\(2本\)/ }).waitFor({ timeout: 90000 });
     assert.deepEqual(await page.locator(".clip-result h3:visible").allTextContents(), ["冒頭の候補", "二番目の候補"]);
+    // 投稿先の上限を超える文は、保存する前に分かる
+    const notes = await page.locator(".post-issues:visible").allTextContents();
+    assert.equal(notes.length, 1);
+    assert.match(notes[0], /このままでは投稿できない.*X: 本文が日本語で約\d+字長い/);
     await page.getByText("Googleドライブへ保存", { exact: true }).click();
     await page.getByRole("button", { name: "設定でGoogle Drive連携を開く" }).click();
     await page.getByRole("heading", { name: "Google Drive連携" }).waitFor();
@@ -33,6 +37,13 @@ run(async (browser, port) => {
   await open("録音は準備で決まる");
   await page.getByRole("button", { name: /先に字幕を作って確認/ }).click();
   assert.equal(await page.getByRole("textbox", { name: "字幕 1", exact: true }).inputValue(), "履歴の字幕その一");
+  // 本物の文字起こしの時刻は秒までで、声の始まりより少し早い。それでも最初の一言から字幕が付く
+  await page.locator("button[aria-pressed]:visible").filter({ hasText: "二番目の候補" }).click();
+  await page.getByRole("button", { name: /先に字幕を作って確認/ }).click();
+  const second = page.getByRole("textbox", { name: "字幕 1", exact: true });
+  await second.waitFor();
+  assert.equal(await second.inputValue(), "履歴の字幕その二");
+  await page.locator("button[aria-pressed]:visible").filter({ hasText: "冒頭の候補" }).click();
   await page.getByRole("button", { name: "Aを新しい出演者に割り当て" }).click();
   await page.getByRole("textbox", { name: "出演者 1 の名前" }).fill("主宰者");
   await all.click(); // 回番号を入れなくても作れる
