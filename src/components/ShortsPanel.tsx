@@ -17,7 +17,7 @@ import DriveSavePanel from "./DriveSavePanel";
 import { readEpisodeDraft, saveEpisodeDraft } from "../lib/video/episodeCaptionCache";
 import { archivedCaptionCues } from "../lib/video/archivedCaptions";
 import PostIssues from "./PostIssues";
-import { settleStarts } from "../lib/video/captionStarts";
+import { settleStarts, withinClip } from "../lib/video/captionStarts";
 import CaptionPreview from "./CaptionPreview";
 import SpeakerAssignments from "./SpeakerAssignments";
 import { alignCues, formatCueTime, type CaptionCue, type SpeechSpan } from "../lib/video/captionAlignment";
@@ -677,9 +677,11 @@ export default function ShortsPanel({ settings, previousTitles, onModelChanged, 
       recordGeminiCache("captions", existing?.episodeId ?? newEpisodeId.current);
       const { captionActivityForRange } = await loadClipLib();
       report("保存済み字幕を音声に合わせています…");
-      const activity = await measureStage("caption-audio-decode", () => captionActivityForRange(file, startSec, endSec, signal));
+      const activity = await measureStage("caption-audio-decode", () => captionActivityForRange(file, archived.fromSec, archived.toSec, signal));
       signal.throwIfAborted();
-      const aligned = await measureStage("caption-alignment", async () => alignCues(settleStarts(archived, activity, durationMs), activity, durationMs));
+      const shift = Math.round((archived.fromSec - startSec) * 1000);
+      const heard = activity.map(run => ({ startMs: run.startMs + shift, endMs: run.endMs + shift }));
+      const aligned = await measureStage("caption-alignment", async () => alignCues(settleStarts(archived.cues, heard, durationMs), withinClip(heard, durationMs), durationMs));
       await verifyHistory();
       return commit(aligned);
     }
