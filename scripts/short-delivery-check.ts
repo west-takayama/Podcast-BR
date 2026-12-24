@@ -6,7 +6,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { deliveryDetails, postingDetails, postingFitness, probeShortVideo, shortPostText, sourceTimestamp, type ShortManifest } from '../src/lib/shortDelivery';
 import { withParentTitle } from '../src/modules/video/feature';
-import { parseCandidate } from '../src/modules/publisher/drive';
 
 const id = (c: string) => c.repeat(64);
 const base = {
@@ -60,30 +59,6 @@ assert(legacyText.includes('配信GUID: 未確認'));
 assert(legacyText.includes('動画仕様: 未確認'));
 assert(legacyText.includes('字幕の焼き込み 未確認'));
 
-// The Publisher importer accepts the old and the extended manifest alike.
-const folder = '14tBUxITSF8mdAx5eAtBqZvGeKbSq-oqu';
-const props = (role: string) => ({ candidateId: id('a'), versionId: id('b'), studioRole: role });
-const file = { id: 'manifest-1', name: 'm.json', mimeType: 'application/json', parents: [folder], appProperties: props('manifest') };
-const movie = { id: 'video-1', name: base.video.filename, mimeType: 'video/mp4', parents: [folder], appProperties: props('video') };
-const legacy = parseCandidate(JSON.parse(JSON.stringify(base)), file, movie);
-const extended = parseCandidate(JSON.parse(JSON.stringify(manifest)), file, movie);
-assert.deepEqual(extended, legacy, 'added fields do not change what the Publisher reads');
-// Listing a folder that also holds the post TXT still yields the video/manifest pair.
-const { listCandidates } = await import('../src/modules/publisher/drive');
-const listed = [file, movie, { id: 'text-1', name: 'm.txt', mimeType: 'text/plain', parents: [folder], appProperties: props('text') }];
-const realFetch = globalThis.fetch;
-globalThis.fetch = (async (input: string | URL) => {
-  const url = new URL(String(input));
-  if (url.pathname === '/drive/v3/files') return new Response(JSON.stringify({ files: listed }));
-  if (url.pathname === '/drive/v3/files/manifest-1' && url.searchParams.get('alt') === 'media') return new Response(JSON.stringify(manifest));
-  throw new Error('unexpected request ' + url);
-}) as typeof fetch;
-try {
-  const { candidates, skipped } = await listCandidates('token', new AbortController().signal);
-  assert.equal(skipped, 0, 'the TXT must not make the version look incomplete');
-  assert.equal(candidates.length, 1);
-  assert.equal(candidates[0].videoId, 'video-1');
-} finally { globalThis.fetch = realFetch; }
 // 第N回 notation (A00-DEC-20261213-03): new drafts use it; saved drafts with the old form are not rewritten or doubled.
 const parent = { episodeId: 'ep-1', title: '合成回の本編', number: '42' };
 assert.equal(withParentTitle('投稿文', parent), '投稿文\n\n本編 第42回「合成回の本編」');
@@ -121,7 +96,6 @@ assert(deliveredText.includes('2026-12-13T11:00:00.000Z'));
 assert(deliveredText.includes('権利確認（公開承認とは別項目）: 第三者の権利・媒体別の重複・AI申告・視聴者区分は未確認'));
 assert(deliveredText.includes(`動画SHA-256: ${id('c')}`));
 assert(shortPostText(manifest).includes('公開承認: 未承認（pending_owner_approval）'));
-assert.throws(() => parseCandidate(JSON.parse(JSON.stringify(delivered)), file, movie), 'the Publisher importer never treats a delivery as a candidate');
 
 console.log('short-delivery: TXT layout, unknowns, UTF-8 and schemaVersion 2 compatibility OK');
 

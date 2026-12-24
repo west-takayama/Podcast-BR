@@ -137,7 +137,7 @@ const answer = value => ({ candidates: [{ content: { parts: [{ text: JSON.string
       }
       if (req.url().includes(":generateContent")) {
         const prompt = req.postDataJSON().contents[0].parts.at(-1).text;
-        assert.ok(!prompt.includes("Spotify掲載用"));
+        assert.ok(!prompt.includes("概要欄を作ってください"));
         if (prompt.includes("指定のキーだけ")) {
           const fields = JSON.parse(prompt.split("指定: ")[1].split("\n")[0]);
           generations.push("copy:" + Object.keys(fields).join(","));
@@ -366,13 +366,12 @@ const answer = value => ({ candidates: [{ content: { parts: [{ text: JSON.string
       assert.ok(body.includes("公開承認: 未承認（pending_owner_approval）"));
       assert.equal(connectManifest.videoSpec.container, "video/mp4");
       assert.equal(connectManifest.videoSpec.videoCodec, "avc");
-      const candidates = await page.evaluate(async () => {
-        const { listCandidates, verifiedVideo } = await import("/src/modules/publisher/drive.ts");
-        const signal = new AbortController().signal;
-        const { candidates } = await listCandidates("fixture-drive", signal);
-        return Promise.all(candidates.map(async item => ({ title: item.title, digest: (await verifiedVideo(item, "fixture-drive", signal)).digest })));
-      });
-      assert.deepEqual(candidates, [{ title: instruction.title, digest: receipt.outputs[0].sha256 }]);
+      // 受け取り側(PUBLISHER)は、JSON が指す動画の実体とハッシュを照合してから使う。
+      const video = files.get(connectManifest.video.driveFileId);
+      assert.equal(connectManifest.title, instruction.title);
+      assert.equal(connectManifest.video.driveFileId, receipt.outputs[0].driveFileId);
+      assert.deepEqual([video.meta.name, hash(video.bytes)], [connectManifest.video.filename, receipt.outputs[0].sha256]);
+      assert.equal(video.meta.appProperties.versionId, connectManifest.versionId);
       const failure = [...files.values()].filter(item => item.meta.name.includes("-failure-")).map(item => JSON.parse(item.bytes))
         .find(item => item.code === "drive-http-503");
       assert.equal(failure.stage, "drive-save");

@@ -77,4 +77,14 @@ assert.equal(summarize(overlap, at).total, 111 * scale + inFlight.estimate!);
 assert.equal(summarize(overlap, at).balanceRemaining, 1_000 * scale - inFlight.estimate!);
 
 
+// 同じ要求は、開いている画面の分だけを重複とみなす
+const twice = emptyBudget(), same = { purpose: "analysis", model: "gemini-3-flash", attempt: 1, requestKey: "key" };
+const left = beginRequest(twice, { ...same, page: "closed" }, "a", at);
+assert.throws(() => beginRequest(twice, { ...same, page: "mine" }, "b", at, new Set(["closed", "mine"])), /実行中/, "別のタブで動いている");
+assert.throws(() => beginRequest(twice, { ...same, page: "mine" }, "b", at), /実行中/, "画面の開閉が分からなければ、これまでどおり止める");
+const again = beginRequest(twice, { ...same, page: "mine" }, "b", at, new Set(["mine"]));
+assert.throws(() => beginRequest(twice, { ...same, page: "mine" }, "c", at, new Set(["mine"])), /実行中/, "同じ画面の二度押し");
+assert.equal(left.state, "pending", "閉じた画面の費用の枠は消さない");
+finishRequest(again, {}, { elapsedMs: 1, status: 200 });
+assert.ok(!("page" in again) && !("requestKey" in again));
 console.log("OK: modality/cache rates, thinking, FX/tax, JST rollover, estimates, calls and reservations");

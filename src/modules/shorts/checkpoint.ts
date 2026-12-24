@@ -1,6 +1,6 @@
 import type { ShortResolution } from "../../lib/video/profiles";
 import type { ShortParent } from "../video/feature";
-import { parseTimestamp } from "../../lib/id3";
+import { parseTimestamp } from "../../lib/timecode";
 import type { CaptionCue } from "../../lib/video/captionAlignment";
 import type { Speaker } from "../../lib/video/speakers";
 
@@ -33,13 +33,13 @@ export type ShortsCheckpoint = {
 };
 
 export function sourceClipRange(
-  clip: { start: string; end: string },
+  clip: { start: string; end: string; trim?: { start: number; end: number } },
   nudge: { start: number; end: number },
   sourceDuration?: number,
 ) {
   const rawStart = (parseTimestamp(clip.start) ?? 0) / 1000;
   const rawEnd = (parseTimestamp(clip.end) ?? (rawStart + 45) * 1000) / 1000;
   const limit = sourceDuration ?? rawEnd;
-  const startSec = Math.min(Math.max(0, limit - 5), Math.max(0, rawStart + nudge.start));
-  return { startSec, endSec: Math.min(limit, startSec + 90, Math.max(startSec + 5, rawEnd + nudge.end)) };
+  const startSec = Math.min(Math.max(0, limit - 5), Math.max(0, rawStart + (clip.trim?.start ?? 0) + nudge.start));
+  return { startSec, endSec: Math.min(limit, startSec + 90, Math.max(startSec + 5, rawEnd + (clip.trim?.end ?? 0) + nudge.end)) };
 }

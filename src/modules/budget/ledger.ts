@@ -9,6 +9,8 @@ export type RequestInfo = {
   usesTools?: boolean;
   requestKey?: string;
   operationId?: string;
+  /** 要求を出した画面。閉じた画面が残した「実行中」を、いまの重複と取り違えないために使う。 */
+  page?: string;
 };
 
 export type BillingMode = "free" | "prepaid" | "postpaid";
@@ -84,7 +86,8 @@ export function summarize(state: BudgetState, now = Date.now()) {
     unpriced: current.filter(entry => entry.state === "unpriced").length };
 }
 
-export function beginRequest(state: BudgetState, info: RequestInfo, id: string, at: number): LedgerEntry {
+/** openPages: いま開いている画面。分からない環境では渡さず、期限が過ぎるまで重複とみなす。 */
+export function beginRequest(state: BudgetState, info: RequestInfo, id: string, at: number, openPages?: Set<string>): LedgerEntry {
   const { settings } = state;
   const rate = info.model && rateFor(info.model, at);
   const metered = !!info.model;
@@ -102,7 +105,8 @@ export function beginRequest(state: BudgetState, info: RequestInfo, id: string, 
       throw new BudgetError("手動確認したチャージ残高が不足しています。予算管理で残高を確認してください。");
     }
   }
-  if (info.requestKey && state.entries.some(entry => entry.requestKey === info.requestKey && entry.state === "pending" && at - entry.at < 10 * 60_000)) {
+  if (info.requestKey && state.entries.some(entry => entry.requestKey === info.requestKey && entry.state === "pending" && at - entry.at < 10 * 60_000 &&
+      (!openPages || !entry.page || openPages.has(entry.page)))) {
     throw new BudgetError("同じGemini要求が別の処理で実行中です。完了後に再確認してください。");
   }
   const entry: LedgerEntry = { ...info, attempt, id, at, month: japanMonth(at), mode: settings.mode, reserved,
@@ -117,6 +121,7 @@ export function finishRequest(entry: LedgerEntry, counts: UsageCounts, result: R
   const { billing, ...observation } = result;
   Object.assign(entry, counts, observation, { finishedAt });
   delete entry.requestKey;
+  delete entry.page;
   entry.success = entry.status !== undefined && entry.status >= 200 && entry.status < 300 && !entry.error;
   if (!entry.model || billing === "none" || (entry.status !== undefined && entry.status >= 400 && entry.status <= 599)) {
     entry.state = "no-charge";

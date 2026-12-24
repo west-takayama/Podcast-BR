@@ -7,6 +7,7 @@ import {
 import { choosePostingFolder } from "../lib/driveOAuth";
 import { useDriveConnection } from "./DriveConnection";
 import { getEpisode } from "../lib/history";
+import { postIssues } from "../lib/postLimits";
 
 /** The parent's public RSS GUID, when this device's history recorded one. Local read only. */
 async function rssGuidOf(clip: DriveShort) {
@@ -59,7 +60,9 @@ export default function DriveSavePanel({ videos, source, encoding }: {
   const run = async (targets: CompletedShort[], target: DriveTarget) => {
     if (!ready || !connection || operation.current || encoding) return;
     const posting = target === "posting";
-    if (posting && !window.confirm(APPROVAL_NOTICE + "\n\n納品しますか？")) return;
+    const issues = !posting ? [] : targets.flatMap(clip => postIssues({ title: clip.title, body: [clip.description, clip.hashtags.join(" ")].filter(Boolean).join("\n\n") })
+      .filter(issue => issue.blocked).map(issue => `・${issue.media}: ${issue.text}`));
+    if (posting && !window.confirm(APPROVAL_NOTICE + (issues.length ? "\n\nこのままでは投稿できない所があります。\n" + issues.join("\n") : "") + "\n\n納品しますか？")) return;
     const controller = new AbortController();
     operation.current = controller;
     setStatus("");

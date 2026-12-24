@@ -57,8 +57,25 @@ async function access<T>(mode: IDBTransactionMode, operation: (state: BudgetStat
 export const readBudget = () => access("readonly", state => state);
 export const updateBudget = (change: (state: BudgetState) => void) => access("readwrite", change);
 
-export const reserveRequest = (info: RequestInfo) =>
-  access("readwrite", state => beginRequest(state, info, crypto.randomUUID(), Date.now()));
+let pageMark: Promise<string | undefined> | undefined;
+/** この画面が開いている間だけ持つ印。画面が閉じると、ブラウザーが自動で外す。 */
+const thisPage = () => pageMark ??= new Promise(resolve => {
+  if (typeof navigator === "undefined" || !navigator.locks) return resolve(undefined);
+  const name = `${storageName}:${crypto.randomUUID()}`;
+  navigator.locks.request(name, () => { resolve(name); return new Promise(() => {}); }).catch(() => resolve(undefined));
+});
+
+/**
+ * 同じ要求の二重実行を防ぎながら、費用の枠を取る。
+ * 返事を待つ間に画面が閉じると「実行中」の記録だけが残る。開き直した人まで止めないよう、
+ * まだ開いている画面の要求だけを重複とみなす(費用の枠は、これまでどおり残す)。
+ */
+export async function reserveRequest(info: RequestInfo) {
+  const page = await thisPage();
+  const openPages = page ? await navigator.locks.query()
+    .then(({ held }) => new Set((held ?? []).map(lock => lock.name ?? "")), () => undefined) : undefined;
+  return access("readwrite", state => beginRequest(state, { ...info, page }, crypto.randomUUID(), Date.now(), openPages));
+}
 
 export const settleRequest = (id: string, counts: UsageCounts, result: RequestResult) =>
   updateBudget(state => {
@@ -85,6 +102,7 @@ export function recordActual(state: BudgetState, month: string, yen: number, thr
       entry.state = "unknown";
       entry.error = "Interrupted";
       delete entry.requestKey;
+      delete entry.page;
     }
   }
 }

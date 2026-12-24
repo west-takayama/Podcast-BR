@@ -25,8 +25,12 @@ const endpoint = "https://generativelanguage.googleapis.com/v1beta/models/gemini
         promptTokensDetails: [{ modality: "AUDIO", tokenCount: 900 }] }, candidates: [{ finishReason: "STOP", content: { parts: [{ text: "private response fixture" }] } }] } });
     });
     const [first, second] = await Promise.all([context.newPage(), context.newPage()]);
+    const openBudget = async () => {
+      await first.getByRole("button", { name: "設定", exact: true }).click();
+      await first.getByText("Geminiの利用量と予算", { exact: true }).click();
+    };
     await Promise.all([first.goto(base), second.goto(base)]);
-    await first.getByRole("button", { name: "予算", exact: true }).click();
+    await openBudget();
     await first.getByRole("heading", { name: "予算管理" }).waitFor();
     await first.getByText("課金方式・換算条件・制作予定", { exact: true }).click();
     await first.getByLabel("課金方式").selectOption("postpaid");
@@ -97,7 +101,7 @@ const endpoint = "https://generativelanguage.googleapis.com/v1beta/models/gemini
     await first.getByText("要求と再利用の記録（4件）").waitFor();
     assert.equal(sent, 3);
     await first.reload();
-    await first.getByRole("button", { name: "予算", exact: true }).click();
+    await openBudget();
     await first.getByText("要求と再利用の記録（4件）").waitFor();
     assert.equal(await first.getByText(/字幕 · 未確定/).count(), 1);
     assert.equal(await first.getByText(/字幕 · 端末内再利用/).count(), 1);

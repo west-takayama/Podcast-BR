@@ -4,7 +4,6 @@
 
 import type { EpisodeMeta, TranscriptSegment, UploadedAudio } from "./gemini";
 import { musicId, type SavedMusic } from "../modules/music/music";
-import type { AudioReport } from "./audio/report";
 
 const DB_NAME = "podcast-br";
 const DB_VERSION = 3;
@@ -12,13 +11,8 @@ const STORE = "episodes";
 /** 変換は済んだが文章が未完成の1件を置く場所。中断からの復帰に使う。 */
 const PENDING_STORE = "pending";
 const PENDING_KEY = "current";
-/**
- * 読み込んだ写真を置く場所。
- * MP3のカバーと縦型ショートの背景で共有する素材なので、
- * タブを切り替えたり開き直したりしても残るようにする。
- */
+/** 制作の途中経過と素材を置く場所。 */
 const ASSET_STORE = "assets";
-const ARTWORK_KEY = "artwork";
 /** 端末のストレージを圧迫しないよう、音声を保持する件数を絞る。 */
 const MAX_AUDIO_RETAINED = 5;
 
@@ -99,26 +93,6 @@ export async function listEpisodes(): Promise<EpisodeRecord[]> {
   return all.sort((a, b) => b.createdAt - a.createdAt);
 }
 
-export async function episodeIndex(): Promise<Pick<EpisodeRecord, "id" | "createdAt">[]> {
-  const db = await openDb();
-  try {
-    return await new Promise((resolve, reject) => {
-      const transaction = db.transaction(STORE, "readonly");
-      const rows: Pick<EpisodeRecord, "id" | "createdAt">[] = [];
-      const query = transaction.objectStore(STORE).openCursor();
-      query.onsuccess = () => {
-        const cursor = query.result;
-        if (!cursor) return;
-        const { id, createdAt } = cursor.value as EpisodeRecord;
-        rows.push({ id, createdAt });
-        cursor.continue();
-      };
-      transaction.oncomplete = () => resolve(rows);
-      transaction.onabort = () => reject(transaction.error ?? new Error("制作履歴を開けません。"));
-    });
-  } finally { db.close(); }
-}
-
 export const getEpisode = (id: string) => tx<EpisodeRecord | undefined>("readonly", (store) => store.get(id));
 
 export async function readProductionEntry<T>(id: string): Promise<T | undefined> {
@@ -178,6 +152,29 @@ export function writeProductionSource(id: string, file: File, activeKey: string,
     const store = transaction.objectStore(ASSET_STORE);
     store.put({ id, value: file });
     store.put({ id: activeKey, value: active });
+  });
+}
+
+export const productionKeys = () => tx<IDBValidKey[]>("readonly",
+  (store) => store.getAllKeys(IDBKeyRange.bound("production:", "production:\uffff")), ASSET_STORE);
+
+/**
+ * guard と対象を**同じ処理の中で読み直してから**書き換える。別のタブが先に書いても、古い判断で上書きしない。
+ * update が undefined を返した対象は、そのまま残す。
+ */
+export function updateProductionEntries(ids: string[], guard: string, update: (value: unknown, guard: unknown, id: string) => unknown) {
+  return writeStores(ASSET_STORE, transaction => {
+    const store = transaction.objectStore(ASSET_STORE);
+    const head = store.get(guard);
+    head.onsuccess = () => {
+      for (const id of ids) {
+        const row = store.get(id);
+        row.onsuccess = () => {
+          const next = row.result && update(row.result.value, head.result?.value, id);
+          if (next !== undefined) store.put({ id, value: next });
+        };
+      }
+    };
   });
 }
 
@@ -348,103 +345,24 @@ export async function dropAllAudio(): Promise<void> {
 }
 
 /**
- * 変換は終わったが文章がまだ無い1件。
- *
- * 60分の回では変換だけで数分かかる。生成の途中でアプリが落ちたり、
- * 画面を切り替えてブラウザに止められたりすると、それまでの変換が消えていた。
- * ここに置いておけば、開き直したときに変換をやり直さずに続けられる。
- *
- * 音声は ArrayBuffer ではなく Blob で持つ。IndexedDB はどちらも保存できるが、
- * Blob なら実体をディスクに持てるうえ、そのまま再生や添付に使える。
+ * 旧版の制作で、変換だけ終わって文章が未完成のまま残った1件。新しくは作らない。
+ * 残っている端末では「作成」から素材として引き継げる。
  */
 export interface PendingConversion {
-  episodeId?: string;
-  id: typeof PENDING_KEY;
   createdAt: number;
   fileName: string;
-  /** 書き出すファイル名。復帰後のダウンロードで使う。 */
-  outputName: string;
-  /** 「◯◯.wav(120 MB)」の表示。 */
-  fileInfo: string;
   durationSec: number;
-  removedSec: number;
-  pauses: number[];
-  /** 配信用の MP3(タグはまだ付いていない)。 */
   mp3: Blob;
-  /** AI 送信用の 32kbps モノラル。 */
-  aiMp3: Blob;
   originalAudio?: boolean;
-  report: AudioReport | null;
-  /** アップロードまで済んでいれば、復帰後の送信も省ける。 */
-  uploaded?: UploadedAudio;
-  /** 変換前に打ち込んだ出演者。開き直しても消えないように控える。 */
   cast?: string;
 }
 
-/** 保持するのは常に1件。新しい変換を始めたら前のものは用済みになる。 */
-export async function savePending(record: Omit<PendingConversion, "id">): Promise<void> {
-  await tx("readwrite", (s) => s.put({ ...record, id: PENDING_KEY }), PENDING_STORE);
-}
-
-export async function patchPending(patch: Partial<PendingConversion>): Promise<void> {
-  const existing = await loadPending();
-  if (!existing) return;
-  await tx("readwrite", (s) => s.put({ ...existing, ...patch, id: PENDING_KEY }), PENDING_STORE);
-}
-
 export async function loadPending(): Promise<PendingConversion | null> {
-  const found = await tx<PendingConversion | undefined>(
-    "readonly",
-    (s) => s.get(PENDING_KEY),
-    PENDING_STORE,
-  );
-  return found ?? null;
+  return (await tx<PendingConversion | undefined>("readonly", (s) => s.get(PENDING_KEY), PENDING_STORE)) ?? null;
 }
 
 export async function clearPending(): Promise<void> {
   await tx("readwrite", (s) => s.delete(PENDING_KEY), PENDING_STORE);
-}
-
-/**
- * 読み込んだ写真。文字が描かれているかどうかも一緒に覚えておく。
- * これを覚えておかないと、開き直すたびに「そのまま使う」に戻ってしまう。
- */
-export interface StoredArtwork {
-  blob: Blob;
-  /** 画像に文字まで描かれていて、こちらで重ねると二重になる状態か。 */
-  asIs: boolean;
-  savedAt: number;
-}
-
-export async function saveArtwork(blob: Blob, asIs: boolean): Promise<void> {
-  await tx(
-    "readwrite",
-    (s) => s.put({ id: ARTWORK_KEY, blob, asIs, savedAt: Date.now() }),
-    ASSET_STORE,
-  );
-}
-
-export async function patchArtwork(patch: Partial<Pick<StoredArtwork, "asIs">>): Promise<void> {
-  const existing = await loadArtwork();
-  if (!existing) return;
-  await tx(
-    "readwrite",
-    (s) => s.put({ ...existing, ...patch, id: ARTWORK_KEY }),
-    ASSET_STORE,
-  );
-}
-
-export async function loadArtwork(): Promise<StoredArtwork | null> {
-  const found = await tx<StoredArtwork | undefined>(
-    "readonly",
-    (s) => s.get(ARTWORK_KEY),
-    ASSET_STORE,
-  );
-  return found ?? null;
-}
-
-export async function clearArtwork(): Promise<void> {
-  await tx("readwrite", (s) => s.delete(ARTWORK_KEY), ASSET_STORE);
 }
 
 export function totalAudioBytes(records: EpisodeRecord[]): number {

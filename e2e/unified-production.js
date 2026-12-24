@@ -1,4 +1,4 @@
-const { selectEpisode, scores } = require("./select-episode");
+const { answer, mockGemini, nav, openStudio, pick, setEpisode, toShorts, samples } = require("./studio");
 const assert = require("node:assert/strict");
 const { execFileSync } = require("node:child_process");
 const { mkdtempSync, rmSync } = require("node:fs");
@@ -7,15 +7,6 @@ const { join } = require("node:path");
 const { chromium } = require("playwright");
 
 const port = process.argv[2] || 4218;
-const answer = data => ({ usageMetadata: { promptTokenCount: 123, candidatesTokenCount: 45, thoughtsTokenCount: 6, cachedContentTokenCount: 0 }, candidates: [{ content: { parts: [{ text: JSON.stringify(data) }] } }] });
-const candidates = {
-  clips: [
-    { start: "00:00", end: "00:05", hook: "最初の候補", scores, why: "理由", socialPost: "ショート用の投稿文", hashtags: ["#対話"] },
-    { start: "00:05", end: "00:10", hook: "次の候補", scores, why: "理由" },
-  ],
-  episodeFacts: ["会話では収録機材について話した。"],
-};
-
 (async () => {
   const temp = mkdtempSync(join(tmpdir(), "studio-video-"));
   const video = join(temp, "fixture.webm");
@@ -27,59 +18,20 @@ const candidates = {
     for (const source of ["speechlike.wav", video]) {
       const ctx = await browser.newContext({ viewport: { width: 390, height: 844 } });
       try {
-        const page = await ctx.newPage();
-        const errors = [];
-        const uploads = [];
-        const generations = [];
-        page.on("pageerror", e => errors.push(e.message));
-        let releaseSpotify;
-        const holdSpotify = new Promise(resolve => { releaseSpotify = resolve; });
-        await ctx.route("**/generativelanguage.googleapis.com/**", async route => {
-          const request = route.request();
-          const url = request.url();
-          if (url.includes("/models?")) return route.fulfill({ json: { models: [{ name: "models/gemini-3-flash", supportedGenerationMethods: ["generateContent"] }] } });
-          if (url.includes("/upload/")) {
-            uploads.push({ bytes: request.postDataBuffer(), mime: request.headers()["content-type"] });
-            return route.fulfill({ json: { file: { name: "files/mock", uri: "https://mock/audio", state: "ACTIVE" } } });
-          }
-          if (url.includes(":generateContent")) {
-            const { parts } = request.postDataJSON().contents[0];
-            generations.push(parts);
-            if (parts.at(-1).text.includes("Spotify掲載用")) {
-              await holdSpotify;
-              return route.fulfill({ json: answer({ titles: ["Spotify確認用"], description: "収録機材についての回です。" }) });
-            }
-            if (parts.at(-1).text.includes("segments")) {
-              return route.fulfill({ json: answer({ segments: [
-                { startMs: 700, endMs: 1200, speaker: "A", text: "収録機材を使います", emphasis: ["機材"], needsReview: false },
-                { startMs: 1500, endMs: 1950, speaker: "B", text: "はい", needsReview: false },
-                { startMs: 2250, endMs: 2750, speaker: "C", text: "そうですね", needsReview: false },
-                { startMs: 3000, endMs: 3600, speaker: "A", text: "説明します", needsReview: false },
-              ] }) });
-            }
-            return route.fulfill({ json: answer(candidates) });
-          }
-          return route.abort();
-        });
-        await page.goto(`http://localhost:${port}/`);
-        await page.locator("input[type=password]").fill("AIzaMOCK");
-        await page.getByRole("button", { name: "保存して閉じる" }).click();
-        const picker = page.locator(".production-picker input[type=file]");
-        await picker.waitFor({ state: "attached" });
-        assert.equal(await picker.count(), 1);
+        let releaseCopy;
+        const holdCopy = new Promise(resolve => { releaseCopy = resolve; });
+        const log = await mockGemini(ctx, { copy: async () => { await holdCopy; } });
+        const { uploads, generations } = log;
+        const { page, errors } = await openStudio(ctx, port);
         const coldStarted = performance.now();
-        await picker.setInputFiles(source);
-        await page.getByRole("heading", { name: /ショートの候補/ }).waitFor();
-        await page.getByText("文章を準備中です。ショートの編集を進められます。").waitFor();
+        await pick(page, source);
+        await page.getByText(/タイトル・概要欄を作っています/).waitFor();
+        await toShorts(page); // 文章を待たずに、ショートの作成へ進める
         assert.equal(await page.getByText("ショートの背景画像（任意）").count(), source === video ? 0 : 1, "the video track should be detected");
-        const music = page.locator(".music-studio");
-        await music.getByText("MUSIC STUDIO", { exact: true }).click();
-        assert.ok(await music.getByRole("button", { name: "楽曲案を生成", exact: true }).isDisabled());
-        await music.getByText("MUSIC STUDIO", { exact: true }).click();
         assert.equal(uploads.length, 1);
         assert(uploads[0].mime === "audio/mpeg" && (uploads[0].bytes.subarray(0, 80).includes(Buffer.from("ID3")) || uploads[0].bytes[0] === 0xff), "only lightweight MP3 goes to Gemini");
-        await page.getByRole("button", { name: "設定", exact: true }).click();
-        await page.getByRole("button", { name: "作成", exact: true }).click();
+        await nav(page, "設定");
+        await nav(page, "ショート");
         await page.getByRole("button", { name: /次の候補/ }).click();
         await page.getByRole("button", { name: /先に字幕を作って確認/ }).click();
         const person = number => page.getByRole("textbox", { name: `出演者 ${number} の名前` });
@@ -92,7 +44,7 @@ const candidates = {
           await page.locator(".caption-preview audio").evaluate(audio => { audio.currentTime = 0.95; });
         };
         const namesAtStart = page.getByLabel("表示中の字幕");
-        const requestCount = () => uploads.length + generations.length;
+        const requestCount = log.count;
         await link("A").waitFor();
         const beforeNames = requestCount();
         for (const [idx, id, name] of [[1, "A", "たそ"], [2, "B", "ゲスト"], [3, "C", "進行"]]) {
@@ -121,7 +73,7 @@ const candidates = {
         await previewAtFirst();
         await namesAtStart.getByText("たそ", { exact: true }).waitFor();
         assert.equal(requestCount(), beforeLink);
-        await selectEpisode(page);
+        if (source === video) await setEpisode(page); // 回番号は任意。無くても書き出せる
         const quality = page.getByLabel("次の書き出しの画質");
         assert.equal(await quality.inputValue(), "sns", "production defaults to the RETRO SNS profile");
         // Exercise the original subtitle test at its native pixel resolution.
@@ -163,21 +115,22 @@ const candidates = {
         }
         assert.equal(uploads.length, 3, "one source upload + one per distinct caption range");
         for (const upload of uploads.slice(1)) {
-          assert.equal(upload.mime, "audio/wav");
-          assert.equal(upload.bytes.toString("ascii", 0, 4), "RIFF");
-          assert.equal(upload.bytes.readUInt32LE(24), 16000);
+          assert.equal(upload.mime, "audio/flac", "caption audio is sent losslessly compressed");
+          assert.equal(upload.bytes.toString("ascii", 0, 4), "fLaC");
+          assert.equal(upload.bytes.readUIntBE(18, 3) >> 4, 16000);
         }
-        for (const parts of generations.filter(parts => parts.at(-1).text.includes("segments"))) {
-          assert.equal(parts[0].file_data.mime_type, "audio/wav");
+        for (const parts of log.of("captions").map(g => g.parts)) {
+          assert.equal(parts[0].file_data.mime_type, "audio/flac");
         }
-        assert.equal(generations.filter(parts => parts.at(-1).text.includes("Spotify掲載用")).length, 1);
-        const copy = generations.find(parts => parts.at(-1).text.includes("Spotify掲載用"));
-        assert.equal(copy.length, 1, "Spotify uses text evidence instead of reprocessing audio");
+        assert.equal(log.of("copy").length, 1);
+        const copy = log.of("copy")[0].parts;
+        assert.equal(copy.length, 1, "the copy uses text evidence instead of reprocessing audio");
         assert.match(copy[0].text, /収録機材について話した/);
-        releaseSpotify();
-        await page.getByText("Spotify確認用", { exact: true }).waitFor();
+        releaseCopy();
+        await nav(page, "作成");
+        await page.getByRole("button", { name: /録音は準備で決まる/ }).first().waitFor();
         await page.getByRole("button", { name: "履歴", exact: true }).click();
-        await page.locator(".history-main").filter({ hasText: "Spotify確認用" }).waitFor();
+        await page.locator(".history-main").filter({ hasText: "録音は準備で決まる" }).waitFor();
         const coldMs = Math.round(performance.now() - coldStarted);
         const networkCalls = requestCount();
         const audioBytes = uploads.reduce((total, upload) => total + upload.bytes.length, 0);
@@ -187,15 +140,18 @@ const candidates = {
         await diagnostics.click();
         const report = await page.getByRole("textbox", { name: "処理時間の記録" }).first().inputValue();
         assert.match(report, /推論トークン 6/);
-        assert.doesNotMatch(report, /AIzaMOCK|https:\/\/mock|収録機材を使います|Spotify確認用/);
+        assert.doesNotMatch(report, /AIzaMOCK|https:\/\/mock|収録機材を使います|録音は準備で決まる/);
         await page.reload();
-        const resume = page.getByRole("button", { name: "保存した制作を再開する" });
+        const resume = page.getByRole("button", { name: "続きから再開する" });
         await resume.waitFor();
         const started = performance.now();
         await resume.click();
+        await toShorts(page);
         await page.getByRole("heading", { name: /書き出した動画\(2本\)/ }).waitFor();
         const resumeMs = Math.round(performance.now() - started);
-        await page.getByText("Spotify確認用", { exact: true }).waitFor();
+        await nav(page, "作成");
+        await page.getByRole("button", { name: /録音は準備で決まる/ }).first().waitFor();
+        await nav(page, "ショート");
         await page.getByRole("button", { name: /次の候補/ }).click();
         await previewAtFirst();
         await namesAtStart.getByText("進行", { exact: true }).waitFor();
@@ -208,7 +164,7 @@ const candidates = {
         await ctx.close();
       }
     }
-    console.log("OK: unified audio/video picker, shared analysis, concurrent editing, captions, bulk speaker names, swap/color, per-clip linking, 9:16 outputs, history and MUSIC STUDIO");
+    console.log("OK: unified audio/video picker, shared analysis, concurrent editing, captions, bulk speaker names, swap/color, per-clip linking, 9:16 outputs, history");
   } finally {
     await browser.close();
     rmSync(temp, { recursive: true, force: true });

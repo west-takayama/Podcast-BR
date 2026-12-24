@@ -10,7 +10,7 @@ const root = process.argv[2];
 const base = new URL(process.argv[3]);
 const files = readdirSync(join(root, "assets"));
 const worker = files.find(name => /^encoder\.worker-.*\.js$/.test(name));
-const longVideo = files.find(name => /^longVideo-.*\.js$/.test(name));
+const clip = files.find(name => /^clip-.*\.js$/.test(name));
 const ffmpeg = (...args) => execFileSync("ffmpeg", ["-v", "error", ...args]);
 const temp = mkdtempSync(join(tmpdir(), "distribution-test-"));
 let wav;
@@ -22,9 +22,9 @@ try {
   rmSync(temp, { recursive: true });
 }
 // AAC is a test fixture for Linux Chromium. Its packets describe the same four-second PCM input.
-// The deployed app and its VideoEncoder, MP4 muxer and OPFS writer are unchanged.
+// The deployed app, its VideoEncoder and its MP4 muxer are unchanged.
 const adts = execFileSync("ffmpeg", ["-v", "error", "-f", "wav", "-i", "pipe:0",
-  "-c:a", "aac", "-b:a", "96k", "-f", "adts", "pipe:1"], { input: wav });
+  "-ar", "48000", "-c:a", "aac", "-b:a", "96k", "-f", "adts", "pipe:1"], { input: wav });
 const packets = [];
 for (let offset = 0; offset < adts.length;) {
   assert.equal(adts[offset], 0xff);
@@ -67,7 +67,7 @@ for (let offset = 0; offset < adts.length;) {
             if (data.type === "error") reject(new Error(data.message));
             if (data.type === "done") resolve(data.mp3);
           };
-          encoder.postMessage({ file, purpose: "publish", mono: true, bitrate: 64, dsp: {} });
+          encoder.postMessage({ file, purpose: "mp3-only", bitrate: 64 });
         });
         window.downloadFixture(new Blob([mp3], { type: "audio/mpeg" }), "synthetic.mp3");
       } finally { encoder.terminate(); }
@@ -80,11 +80,11 @@ for (let offset = 0; offset < adts.length;) {
 
     const mp4Download = page.waitForEvent("download");
     void mp4Download.catch(() => {});
-    await page.evaluate(async ({ longVideo, packets }) => {
+    await page.evaluate(async ({ clip, packets }) => {
       globalThis.AudioEncoder = class {
         static async isConfigSupported(config) {
           return { config, supported: config.codec === "mp4a.40.2" &&
-            config.numberOfChannels === 1 && config.sampleRate === 44100 };
+            config.numberOfChannels === 1 && config.sampleRate === 48000 };
         }
         constructor({ output }) { this.output = output; }
         state = "unconfigured";
@@ -94,34 +94,31 @@ for (let offset = 0; offset < adts.length;) {
         encode(data) { this.samples += data.numberOfFrames; }
         close() { this.state = "closed"; }
         async flush() {
-          if (this.samples !== 4 * 44100) throw new Error(`Unexpected AAC input: ${this.samples}`);
+          if (this.samples !== 4 * 48000) throw new Error(`Unexpected AAC input: ${this.samples}`);
           for (const [i, data] of packets.entries()) {
-            const start = Math.round(i * 1024e6 / 44100);
-            const end = Math.round((i + 1) * 1024e6 / 44100);
+            const start = Math.round(i * 1024e6 / 48000);
+            const end = Math.round((i + 1) * 1024e6 / 48000);
             this.output(new EncodedAudioChunk({ type: "key", timestamp: start, duration: end - start, data: new Uint8Array(data) }),
-              i === 0 ? { decoderConfig: { codec: "mp4a.40.2", sampleRate: 44100, numberOfChannels: 1,
-                description: new Uint8Array([0x12, 0x08]) } } : undefined);
+              i === 0 ? { decoderConfig: { codec: "mp4a.40.2", sampleRate: 48000, numberOfChannels: 1,
+                description: new Uint8Array([0x11, 0x88]) } } : undefined);
           }
         }
       };
-      const { generateLongVideo } = await import(new URL(`./assets/${longVideo}`, location.href));
-      const output = await generateLongVideo({
-        file: window.syntheticFile, title: "合成素材", number: "1", height: 360, signal: new AbortController().signal,
-        onProgress() {},
-      });
-      window.downloadFixture(output.file, "synthetic.mp4");
-    }, { longVideo, packets });
+      const { renderClip } = await import(new URL(`./assets/${clip}`, location.href));
+      const output = await renderClip({ recording: window.syntheticFile, startSec: 0, endSec: 4, hook: "合成素材", showName: "", accent: "#ffd400" });
+      window.downloadFixture(output, "synthetic.mp4");
+    }, { clip, packets });
     const mp4 = await (await mp4Download).path();
     const { streams } = JSON.parse(execFileSync("ffprobe", ["-v", "error", "-show_streams", "-of", "json", mp4]));
     const video = streams.find(stream => stream.codec_type === "video");
     const audio = streams.find(stream => stream.codec_type === "audio");
     assert.deepEqual([video.codec_name, video.width, video.height, video.r_frame_rate, video.nb_frames, audio.codec_name],
-      ["h264", 640, 360, "24/1", "96", "aac"]);
+      ["h264", 720, 1280, "30/1", "120", "aac"]);
     assert.ok(Math.abs(Number(video.duration) - Number(audio.duration)) < 0.06);
     ffmpeg("-xerror", "-i", mp4, "-f", "null", "-");
     assert.deepEqual(external, []);
     assert.deepEqual(errors, []);
-    console.log(`ZIP runtime: MP3 generation, download and decode passed. MP4 360p/24fps, 96 frames, video ${video.duration}s, AAC ${audio.duration}s, download and decode passed. External requests: 0.`);
+    console.log(`ZIP runtime: MP3 generation, download and decode passed. MP4 720x1280/30fps, 120 frames, video ${video.duration}s, AAC ${audio.duration}s, download and decode passed. External requests: 0.`);
   } finally {
     await browser.close();
   }

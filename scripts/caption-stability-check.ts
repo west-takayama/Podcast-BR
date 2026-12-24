@@ -21,6 +21,8 @@ const cases = [
   { name: "string-ms", response: () => envelope(json({ segments: [{ ...cue, startMs: "50" }] })), requests: 1, accepted: true },
   { name: "optional", response: () => envelope(json({ segments: [{ ...cue, emphasis: undefined, needsReview: undefined }] })), requests: 1, accepted: true },
   { name: "null-ms", response: () => envelope(json({ segments: [{ ...cue, endMs: null }] })), requests: 1, accepted: true },
+  { name: "late-end", response: (_: number, seconds: number) => envelope(json({ segments: [cue, { ...cue, startMs: seconds * 1000 - 800, endMs: seconds * 1000 + 40 }] })), requests: 1, accepted: true },
+  { name: "far-end", response: (_: number, seconds: number) => envelope(json({ segments: [{ ...cue, endMs: seconds * 1000 + 5000 }] })), requests: 2, issue: "schema" },
   { name: "repair-once", response: (n: number) => n === 1 ? envelope('{"different":[]}') : valid(), requests: 2, accepted: true },
   { name: "missing-core", response: () => envelope(json({ segments: [cue, { ...cue, speaker: undefined }] })), requests: 2, issue: "schema" },
   { name: "wrong-unit", response: () => envelope(json({ segments: [{ ...cue, start: 0.05, startMs: undefined }] })), requests: 2, issue: "schema" },
@@ -71,7 +73,7 @@ try {
             assert.ok(config.maxOutputTokens <= 8192);
           }
           await jitter();
-          return fixture.response(requests);
+          return fixture.response(requests, seconds);
         };
         let result;
         let failed = false;
@@ -83,6 +85,8 @@ try {
         if (expectedSuccess) {
           const correct = fixture.name === "limit-split"
             ? result?.length === 2 && result[1].startMs === seconds * 500 + 50
+            : fixture.name === "late-end"
+            ? result?.length === 2 && result[1].endMs === seconds * 1000 && result[1].needsReview && !result[0].needsReview
             : result?.length === 1 && result[0].text === cue.text && result[0].startMs === cue.startMs &&
               result[0].endMs === (fixture.name === "null-ms" ? null : cue.endMs) && result[0].speakerId === cue.speaker;
           if (correct && requests === 1) first++;
@@ -135,3 +139,22 @@ try {
   assert.equal(getTimings().at(-1)?.caption?.issue, "cancelled");
   console.log("caption-stability: OK");
 } finally { globalThis.fetch = original; }
+
+// FLAC を受け付けないモデルでは、同じ音を WAV で頼み直し、以後は最初から WAV で送る
+{
+  const types: string[] = [];
+  const fetchBefore = globalThis.fetch;
+  globalThis.fetch = async (_, init) => {
+    const type = JSON.parse(String(init?.body)).contents[0].parts[0].inline_data.mime_type as string;
+    types.push(type);
+    return type === "audio/flac" ? new Response('{"error":{"message":"Unsupported MIME type: audio/flac"}}', { status: 400 }) : valid();
+  };
+  try {
+    const ask = () => transcribeRange({ apiKey: "private-test-key", model: "gemini-3.5-flash-lite", durationMs: 30_000, audio: { wav: pcm(30) }, getWav: async () => pcm(30), onStatus: () => {} });
+    assert.equal((await ask()).length, 1);
+    assert.deepEqual(types, ["audio/flac", "audio/wav"]);
+    assert.equal((await ask()).length, 1);
+    assert.deepEqual(types.slice(2), ["audio/wav"], "二度は試さない");
+  } finally { globalThis.fetch = fetchBefore; }
+  console.log("caption audio format fallback: OK");
+}

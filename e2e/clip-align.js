@@ -1,5 +1,4 @@
-const { selectEpisode } = require("./select-episode");
-const { openLegacy } = require("./legacy-production");
+const { mockGemini, openStudio, pick, toShorts, scores } = require("./studio");
 // 切り抜きが「頼んだ場所」を切り出しているか。
 //
 // ここがずれていると、縦型ショートの中身が別の場面になる。しかも
@@ -39,14 +38,6 @@ function makeMarkedWav(path) {
   fs.writeFileSync(path, buf);
 }
 
-const META = (start, end) => ({
-  titles: ["目印の回"], description: "説明", showNotes: "-",
-  chapters: [{ time: "00:00", label: "オープニング" }],
-  hashtags: ["#t"], transcriptSummary: "要約", keywords: ["k"],
-  clips: [{ start, end, hook: "ここ", why: "山場" }],
-});
-const MODELS = { models: [{ name: "models/gemini-3-flash", supportedGenerationMethods: ["generateContent"] }] };
-
 /** 切り抜いた音を鳴らして、何秒地点の目印が入っているかを数える。 */
 async function countBeeps(url) {
   const buf = await (await fetch(url)).arrayBuffer();
@@ -82,49 +73,18 @@ async function countBeeps(url) {
   makeMarkedWav("marked.wav");
   const browser = await chromium.launch(require("./browser-options"));
   const ctx = await browser.newContext({ viewport: { width: 390, height: 900 } });
-  const page = await ctx.newPage();
-  page.on("pageerror", (e) => console.log("PAGE ERROR:", e.message));
   const fails = [];
   const RANGE = { start: "00:12", end: "00:24" };
 
-  await page.route("**/generativelanguage.googleapis.com/**", (r) => {
-    const u = r.request().url();
-    if (u.includes("/v1beta/models?"))
-      return r.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(MODELS) });
-    if (u.includes("/upload/v1beta/files"))
-      return r.fulfill({ status: 200, contentType: "application/json",
-        body: JSON.stringify({ file: { name: "files/m", uri: "https://mock/f", state: "ACTIVE" } }) });
-    if (u.includes(":generateContent"))
-      return r.fulfill({ status: 200, contentType: "application/json",
-        body: JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify(META(RANGE.start, RANGE.end)) }] } }] }) });
-    return r.fulfill({ status: 404, body: "no" });
-  });
-
-  await page.goto(`http://localhost:${PORT}/`);
-  if (await page.locator("input[type=password]").count()) {
-    await page.fill("input[type=password]", "AIzaMOCK");
-    await page.waitForTimeout(1200);
-    await page.click("button:has-text('保存して閉じる')");
-  }
-
-  console.log("=== 目印入りの音を変換する ===");
-  await openLegacy(page);
-  await page.setInputFiles(".legacy-production .drop input[type=file]", "marked.wav");
-  await page.waitForSelector("h2:has-text('投稿素材が完成しました'), .error", { timeout: 300000 });
-  if (await page.locator(".error").count()) throw new Error(await page.textContent(".error"));
-
-  const whole = await page.evaluate(countBeeps, await page.evaluate(() => document.querySelector("a.dl").href));
-  console.log("  書き出した MP3:", whole.seconds.toFixed(1), "秒");
-  console.log("  見つけた目印(先頭6つ):", whole.groups.slice(0, 6).map((g) => `${g.at}秒→${g.n}個`).join(" "));
-  const ok0 = whole.groups.slice(0, 5).every((g) => Math.abs(g.n - (g.at + 1)) <= 1);
-  console.log("  目印が秒数と一致:", ok0 ? "一致" : "ずれている");
-  if (!ok0) fails.push("元の MP3 の時点で目印がずれている(試験信号の問題)");
+  await mockGemini(ctx, { analysis: { clips: [{ ...RANGE, hook: "ここ", why: "山場", scores }], episodeFacts: ["目印の回"], topics: [], summary: "" } });
+  const { page } = await openStudio(ctx, PORT);
+  await pick(page, "marked.wav");
+  await toShorts(page);
 
   console.log(`\n=== 「${RANGE.start}〜${RANGE.end}」を切り抜く ===`);
-  const studio = page.locator(".card").filter({ has: page.locator(".clip-trim") }).first();
+  const studio = page.locator(".card").filter({ has: page.locator(".clip-trim") }).filter({ visible: true }).first();
   await studio.scrollIntoViewIfNeeded();
   await studio.getByRole("checkbox", { name: /字幕を入れる/ }).uncheck();
-  await selectEpisode(page);
   const btn = studio.locator("button").filter({ hasText: "縦型" }).first();
   if (!(await btn.count())) {
     console.log("  ボタン:", (await studio.locator("button").allInnerTexts()).join(" / "));
@@ -141,7 +101,7 @@ async function countBeeps(url) {
       await page.locator("video.card-preview").first().evaluate(video => { video.preload = "metadata"; video.load(); });
       await page.waitForFunction(() => document.querySelector("video.card-preview")?.videoWidth > 0);
       const dimensions = await page.locator("video.card-preview").first().evaluate(video => [video.videoWidth, video.videoHeight]);
-      if (dimensions[0] !== 1080 || dimensions[1] !== 1920) fails.push(`縦型寸法が違う(${dimensions.join("x")})`);
+      if (dimensions[0] !== 720 || dimensions[1] !== 1280 /* 既定は RETRO STANDARD(SNS対応) */) fails.push(`縦型寸法が違う(${dimensions.join("x")})`);
       console.log("  縦型寸法:", dimensions.join("x"));
       console.log("  切り抜きの長さ:", got.seconds.toFixed(1), "秒(頼んだのは 12秒)");
       console.log("  中に入っていた目印:", got.groups.slice(0, 8).map((g) => `${g.n}個`).join(" "));

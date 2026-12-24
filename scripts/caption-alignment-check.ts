@@ -1,8 +1,6 @@
 import assert from "node:assert/strict";
-import { performance } from "node:perf_hooks";
 import { alignCues, detectActivity, displayCueAt, type CaptionCue } from "../src/lib/video/captionAlignment";
 import { addSpeaker, displayCues, swapSpeakerNames, type Speaker } from "../src/lib/video/speakers";
-import { captionsForRange } from "../src/lib/video/clip";
 
 const starts = [420, 2110, 3200, 4900, 7680, 9400, 10130, 13150];
 const ends = [1030, 2770, 3790, 6500, 7990, 9880, 10990, 13810];
@@ -17,22 +15,6 @@ for (const [i, start] of starts.entries()) {
 }
 const activity = detectActivity([new Float32Array(pcm.length), pcm], rate);
 assert.deepEqual(activity, starts.map((startMs, i) => ({startMs, endMs: ends[i]})));
-const baseOffset = 47 * 60 + 12.345;
-const legacyTime = (sec: number) => {
-  const t = Math.round(sec * 10);
-  return `${Math.floor(t / 600)}:${((t % 600) / 10).toFixed(1).padStart(4, "0")}`;
-};
-const levels = new Float32Array(duration / 50);
-for (let i = 0; i < levels.length; i++) {
-  const block = pcm.subarray(i * 800, (i + 1) * 800);
-  levels[i] = Math.sqrt(block.reduce((n, x) => n + x * x, 0) / block.length);
-}
-const stats = (values: number[]) => {
-  const sorted = values.map(Math.abs).sort((a,b) => a-b);
-  const n = sorted.length;
-  return { mae: Math.round(sorted.reduce((a,b) => a+b) / n), median: Math.round((sorted[Math.floor((n-1)/2)] + sorted[Math.ceil((n-1)/2)]) / 2), p95: Math.round(sorted[Math.ceil(n * 0.95)-1]) };
-};
-
 const offsets = [
   { name: "constant", values: starts.map(() => 180) },
   { name: "per-utterance", values: [120, -90, 190, -100, 70, -150, 210, -100] },
@@ -43,39 +25,7 @@ for (const scenario of offsets) {
     startMs: start + scenario.values[i], endMs: ends[i] + scenario.values[i],
     text: texts[i], speakerId: ["A","B","C"][i%3], needsReview: false, emphasis: [],
   }));
-  const old = () => captionsForRange(raw.map(cue => ({
-    time: legacyTime(baseOffset + cue.startMs! / 1000), text: cue.text, speaker: cue.speakerId,
-  })), baseOffset, baseOffset + duration / 1000, levels);
   const aligned = alignCues(raw, activity, duration);
-  const legacy = old();
-  // Concatenate split pages to identify all rendered pieces for each original cue.
-  const matched = [];
-  let cursor = 0;
-  for (const text of texts) {
-    const pieces = [];
-    let joined = "";
-    while (cursor < legacy.length && joined.length < text.length) {
-      const piece = legacy[cursor++];
-      pieces.push(piece); joined += piece.text;
-    }
-    assert.equal(joined, text);
-    matched.push({ startMs: (pieces[0].atSec - baseOffset) * 1000, endMs: (pieces.at(-1)!.endSec - baseOffset) * 1000 });
-  }
-  const measures = (cues: {startMs: number | null; endMs: number | null}[]) => ({
-    start: stats(cues.map((cue,i) => cue.startMs! - starts[i])),
-    end: stats(cues.map((cue,i) => cue.endMs! - ends[i])),
-  });
-  const time = <T>(op: () => T) => {
-    const samples = [];
-    for (let batch = 0; batch < 5; batch++) {
-      const started = performance.now();
-      for (let i = 0; i < 250; i++) op();
-      samples.push((performance.now() - started) / 250);
-    }
-    return Number(samples.sort((a,b) => a-b)[2].toFixed(3));
-  };
-  console.log(JSON.stringify({ scenario: scenario.name, old: measures(matched), next: measures(aligned),
-    oldMs: time(old), alignedMs: time(() => alignCues(raw, activity, duration)) }));
   assert.deepEqual(aligned.map(cue => cue.startMs), starts);
   assert.deepEqual(aligned.map(cue => cue.endMs), ends);
 }
@@ -112,13 +62,77 @@ const transcript = [
   { time: "00:40.000", text: "後半", speaker: "C" },
 ];
 const archived = archivedCaptionCues(transcript, 12, 15, 40);
-assert.deepEqual(archived?.map(cue => [cue.startMs, cue.endMs, cue.speakerId, cue.needsReview]), [[250, null, "B", true]]);
+assert.deepEqual(archived?.cues.map(cue => [cue.startMs, cue.endMs, cue.speakerId, cue.needsReview]), [[250, null, "B", true]]);
 assert.equal(archivedCaptionCues(transcript.slice(0, 2), 12, 25, 40), null, "truncated transcript must not replace short transcription");
 assert.equal(archivedCaptionCues(transcript, 19, 24, 40), null, "no stored utterance in this range");
-saveEpisodeDraft("archived-test", "original", "[12,15]", archived!);
-assert.equal(readEpisodeDraft("archived-test", "original", "[12,15]"), archived);
+assert.deepEqual([archived!.fromSec, archived!.toSec], [10.75, 15.5], "前後を少し広く聴く");
+saveEpisodeDraft("archived-test", "original", "[12,15]", archived!.cues);
+assert.equal(readEpisodeDraft("archived-test", "original", "[12,15]"), archived!.cues);
 assert.equal(readEpisodeDraft("other-episode", "original", "[12,15]"), undefined);
 assert.equal(readEpisodeDraft("archived-test", "original", "[13,15]"), undefined);
 console.log("archived captions and exact-range episode cache: OK");
 
 assert.equal(readEpisodeDraft("archived-test", "replacement", "[12,15]"), undefined);
+
+// 長い発言は、言葉を変えずに読みやすい長さへ分ける
+const { PAGE_CHARS, pagesOf, phrases, splitText } = await import("../src/lib/video/captionPages");
+const long = "正直に言うと、お金のことしか考えていなかったんです。次の日、いつもの電車に乗れなかったんですよ。駅のベンチに座って、二時間ぐらい空を見ていました。";
+assert.equal(splitText(long).join(""), long);
+assert.ok(splitText(long).every(part => part.length <= PAGE_CHARS && part.endsWith("。")));
+const flat = "それでやっぱり仕事を続けるかどうかをずっと考えていたんだけど結局答えが出なくてそのまま三年たってしまったという感じですね";
+assert.equal(splitText(flat).join(""), flat);
+assert.ok(splitText(flat).every(part => part.length <= PAGE_CHARS), "句読点が無くても分ける");
+assert.equal(phrases(long).join(""), long);
+assert.deepEqual(splitText("短い発言です。"), ["短い発言です。"]);
+const paged = pagesOf(long, 1000, 13000, [{ startMs: 4700, endMs: 5100 }, { startMs: 5300, endMs: 5330 }]);
+assert.equal(paged[0].startMs, 1000);
+assert.equal(paged[paged.length - 1].endMs, 13000);
+assert.ok(paged.every((page, i) => page.endMs - page.startMs >= 700 && (!i || page.startMs === paged[i - 1].endMs)), "重ならず、すき間も空かない");
+assert.equal(paged[1].startMs, 5100, "声の切れ目に合わせる");
+assert.equal(pagesOf(long, 0, 1500).length, 1, "短すぎる時間には詰め込まない");
+// 終わりの時刻が無い発言は、息継ぎでは消さず、声が止まるところまで出す
+const open = (text: string, startMs: number): CaptionCue => ({ startMs, endMs: null, text, speakerId: "A", emphasis: [], needsReview: true });
+const speech = [{ startMs: 1000, endMs: 4000 }, { startMs: 4300, endMs: 9000 }, { startMs: 10000, endMs: 10600 }];
+const ended = alignCues([open(long, 1000), open("はい", 10000)], speech, 60_000);
+assert.deepEqual(ended.map(cue => [cue.startMs, cue.endMs]), [[1000, 9000], [10000, 10600]]);
+assert.deepEqual(ended[0].gaps, [{ startMs: 4000, endMs: 4300 }]);
+const music = alignCues([open("はい", 1000)], [{ startMs: 1000, endMs: 30_000 }], 60_000);
+assert.ok(music[0].endMs! <= 4000, "音楽が続いても、短い返事を出し続けない");
+assert.equal(alignCues([open("はい", 1000)], [], 60_000)[0].endMs, 2200, "声の位置が分からなければ文字数から");
+console.log("caption pages and open-ended speech: OK");
+
+// 履歴の時刻は秒までで、少しずれている。区間の発言を順番どおりに、実際の声へ当てはめる
+const { settleStarts, withinClip } = await import("../src/lib/video/captionStarts");
+const spokenRuns = [[120, 700], [1100, 2900], [3300, 4900], [5500, 7100], [7500, 9300], [9900, 10500]].map(([startMs, endMs]) => ({ startMs, endMs }));
+const rough = archivedCaptionCues([
+  { time: "00:02", text: "前の話", speaker: "B" },
+  { time: "00:10", text: "毎日、おなじベンチにすわっていました、しらないおじいさんと", speaker: "A" },
+  { time: "00:15", text: "それはいいはなしですね、おくさんはなんていいましたか", speaker: "B" },
+  { time: "00:19", text: "なにもいわない", speaker: "A" },
+  { time: "00:40", text: "後の話", speaker: "B" },
+], 10.4, 21.4, 60)!.cues;
+assert.deepEqual(rough.map(cue => cue.startMs), [-400, 4600, 8600], "区間の少し手前の発言も候補に残す");
+const settled = settleStarts(rough, spokenRuns, 11_000);
+assert.deepEqual(settled.map(cue => cue.startMs), [120, 5500, 9900], "最初の一言が抜けず、声の始まりから出る");
+assert.deepEqual(settled.map(cue => cue.text), rough.map(cue => cue.text), "言葉は変えない");
+assert.ok(settled.every(cue => cue.needsReview && cue.coarse === undefined));
+// 声の位置が分からない録音では、切り捨てられた端数の分だけ直す
+assert.deepEqual(settleStarts(rough, [], 11_000).map(cue => cue.startMs), [100, 5100, 9100]);
+const exact = archivedCaptionCues(transcript, 12, 15, 40)!.cues;
+assert.deepEqual(settleStarts(exact, [], 3000).map(cue => cue.startMs), [250], "ミリ秒まである時刻は動かさない");
+// 大半が区間の前に話し終わっている発言は出さない
+const tail = settleStarts([{ ...rough[1], startMs: -1400, coarse: undefined, text: "みじかいはなし" }, { ...rough[1], startMs: 1100, coarse: undefined, text: "それでやめたんですよ" }], spokenRuns.slice(1, 2), 3000);
+assert.deepEqual(tail.map(cue => cue.text), ["それでやめたんですよ"]);
+// 1つの行が長く、切り抜きがその途中で始まって途中で終わる。区間の中で話す文だけを出す
+const plan = archivedCaptionCues([
+  { time: "00:20", text: "さいしょのはなしはこうでした。つぎのはなしがおもしろくて、みんなでわらったんです。さいごのはなしはまたこんど。", speaker: "A" },
+  { time: "00:29", text: "後の話", speaker: "B" },
+], 23.1, 26.5, 60)!;
+assert.deepEqual([plan.fromSec, plan.toSec, plan.cues.length], [18.5, 29.5, 1], "行の始まりから次の行まで聴く");
+const around = [[-2600, -400], [100, 1700], [1950, 3300], [3700, 5700]].map(([startMs, endMs]) => ({ startMs, endMs }));
+const middle = settleStarts(plan.cues, around, 3400);
+assert.deepEqual(middle.map(cue => [cue.startMs, cue.text]), [[100, "つぎのはなしがおもしろくて、みんなでわらったんです。"]]);
+assert.deepEqual(alignCues(middle, withinClip(around, 3400), 3400).map(cue => [cue.startMs, cue.endMs]), [[100, 3300]]);
+assert.match(settleStarts(plan.cues, [], 3400).map(cue => cue.text).join(), /^つぎのはなしがおもしろくて、/, "声の位置が分からなくても、時刻と文字数から見当をつける");
+assert.equal(archivedCaptionCues([{ time: "00:20", text: "はい。", speaker: "A" }, { time: "00:50", text: "後の話", speaker: "B" }], 40, 45, 60), null, "とうに話し終わっている短い発言は使わない");
+console.log("archived starts settle on the voice: OK");

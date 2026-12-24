@@ -8,7 +8,7 @@
 // 端末内の検索だけで完結する(通信なし)。
 
 import type { EpisodeRecord } from "./history";
-import { parseTimestamp } from "./id3";
+import { parseTimestamp } from "./timecode";
 
 export interface Hit {
   episodeId: string;

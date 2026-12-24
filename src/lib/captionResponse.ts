@@ -85,16 +85,18 @@ export function parseCaptionResponse(
       if (keys.length > 1) throw new CaptionResponseError("schema");
       return keys.length ? row[keys[0]] : undefined;
     };
-    const boundary = (value: unknown) => {
+    const boundary = (value: unknown, limit = durationMs) => {
       if (value === null) return null;
       const number = typeof value === "string" && /^\d+$/.test(value) ? Number(value) : value;
-      if (typeof number !== "number" || !Number.isSafeInteger(number) || number < 0 || number > durationMs) {
+      if (typeof number !== "number" || !Number.isSafeInteger(number) || number < 0 || number > limit) {
         throw new CaptionResponseError("schema");
       }
       return number;
     };
     const startMs = boundary(read("startMs", "start_ms"));
-    const endMs = boundary(read("endMs", "end_ms"));
+    // 最後の発言の終わりは、区間の長さを少し超えて返ることがある。それだけで全部を捨てず、区間の終わりに収める
+    const saidEnd = boundary(read("endMs", "end_ms"), durationMs + 1000);
+    const endMs = saidEnd === null ? null : Math.min(saidEnd, durationMs);
     const speaker = read("speaker", "speakerId", "speaker_id");
     const text = read("text", "transcript");
     const emphasis = read("emphasis");
@@ -106,7 +108,7 @@ export function parseCaptionResponse(
     return {
       startMs, endMs, speakerId: speaker.trim(), text: text.trim(),
       emphasis: [...new Set<string>((emphasis ?? []).filter((word: string) => !!word && text.includes(word)))].slice(0, 2),
-      needsReview: review !== false || startMs === null || endMs === null || speaker.trim() === "不明",
+      needsReview: review !== false || endMs !== saidEnd || startMs === null || endMs === null || speaker.trim() === "不明",
     };
   });
 }

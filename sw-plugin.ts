@@ -24,8 +24,7 @@ export function serviceWorker(distribution = false): Plugin {
     name: "podcast-br-sw",
     apply: "build",
     generateBundle(_options, bundle) {
-      const onDemand = /^assets\/(?:AudioPanel|AnalyticsPanel|FeaturePanel|longVideo)-/;
-      const assets = Object.keys(bundle).filter((name) => name !== "index.html" && !onDemand.test(name));
+      const assets = Object.keys(bundle).filter((name) => name !== "index.html");
       // "./" は index.html のこと。ナビゲーションはこの URL で解決される
       const precache = ["./", ...assets, ...STATIC_FILES, ...(distribution ? ["codec/lame.mjs", "codec/studio.wasm"] : [])].sort();
       const version = createHash("sha256").update(precache.join("\n")).digest("hex").slice(0, 12);

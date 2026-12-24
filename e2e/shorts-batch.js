@@ -1,4 +1,4 @@
-const { selectEpisode } = require("./select-episode");
+const { nav, toShorts } = require("./studio");
 const assert = require("node:assert/strict");
 const { chromium } = require("playwright");
 
@@ -70,18 +70,19 @@ const candidates = {
       if (!req.url().includes(":generateContent")) return route.abort();
       const { parts } = req.postDataJSON().contents[0];
       const prompt = parts.at(-1).text;
-      if (prompt.includes("Spotify掲載用")) return route.fulfill({ json: answer({ titles: ["確認用"], description: "検証。" }) });
-      if (!prompt.includes("segments")) {
+      if (prompt.includes("概要欄を作ってください")) return route.fulfill({ json: answer({ titles: ["確認用"], description: "検証。" }) });
+      if (!prompt.includes("startMs")) {
         clipRequests++;
         return route.fulfill({ json: answer(useThirtySecondCandidate ? { ...candidates, clips: [{ ...candidates.clips[0], end: 30 }] } : candidates) });
       }
       if (parts[0].inline_data) {
         inlineRequests++;
         assert.equal(req.headers()["x-goog-api-key"], "AIzaMOCK");
-        assert.equal(parts[0].inline_data.mime_type, "audio/wav");
-        const wav = Buffer.from(parts[0].inline_data.data, "base64");
-        assert.equal(wav.toString("ascii", 0, 4), "RIFF");
-        assert.equal(wav.length, 960044);
+        assert.equal(parts[0].inline_data.mime_type, "audio/flac");
+        const flac = Buffer.from(parts[0].inline_data.data, "base64");
+        assert.equal(flac.toString("ascii", 0, 4), "fLaC");
+        assert.ok(Math.abs(flac.readUInt32BE(22) - 480000) < 16000, "30 seconds at 16 kHz, give or take the pause it was aligned to");
+        assert.ok(flac.length < 960044 * 0.7, `lossless compression: ${flac.length} bytes`);
         return route.fulfill({ json: answer({ segments: [
           { startMs: 500, endMs: 1400, text: "インライン字幕", speaker: "A", needsReview: false },
         ] }) });
@@ -105,8 +106,8 @@ const candidates = {
     const box = i => page.getByRole("checkbox", { name: `候補${i}を一括生成に含める`, exact: true });
     const start = page.getByRole("button", { name: "選択した動画をまとめて生成" });
     const outputs = page.locator(".clip-result");
+    await toShorts(page);
     await box(5).waitFor();
-    await selectEpisode(page);
     await page.getByRole("button", { name: "全選択" }).click();
     await page.getByRole("button", { name: "全解除" }).click();
     assert(await start.isDisabled());
@@ -178,12 +179,14 @@ const candidates = {
     assert.deepEqual(lightSize, [720, 1280]);
     assert.equal(transcriptions.length, 6, "changing export resolution reuses captions");
     const urls = await outputs.locator("a[download]").evaluateAll(links => links.map(link => link.href));
+    await nav(page, "作成");
     await page.getByRole("button", { name: "別の素材にする" }).click();
     assert.equal(await outputs.count(), 0);
     assert((await page.evaluate(() => window.probe.revoked)).filter(url => urls.includes(url)).length === 5);
 
     useThirtySecondCandidate = true;
     await page.locator(".production-picker input").setInputFiles("speechlike.wav");
+    await toShorts(page);
     await page.getByRole("button", { name: "先に字幕を作って確認する" }).click();
     await page.getByRole("textbox", { name: "字幕 1", exact: true }).waitFor();
     assert.equal(await page.getByRole("textbox", { name: "字幕 1", exact: true }).inputValue(), "インライン字幕");

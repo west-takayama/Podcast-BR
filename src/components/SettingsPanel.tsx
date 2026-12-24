@@ -1,5 +1,5 @@
-import { useEffect, useState, type Dispatch, type SetStateAction } from "react";
-import TimingDiagnostics from "./TimingDiagnostics";
+import { lazy, Suspense, useEffect, useState, type Dispatch, type SetStateAction } from "react";
+import LegacyData from "./LegacyData";
 import CopyButton from "./CopyButton";
 import { clearErrors, errorsAsText, loadErrors, summarize } from "../lib/errorLog";
 
@@ -62,9 +62,14 @@ import type { Settings } from "../lib/settings";
 import { TONE_LABELS, TITLE_STYLE_LABELS, type Tone, type TitleStyle } from "../lib/prompt";
 import { listModels, pickDefaultModel, type ModelInfo } from "../lib/gemini";
 
+const BudgetPanel = lazy(() => import("../modules/budget/BudgetPanel"));
+const ReliabilityDiagnostics = lazy(() => import("./ReliabilityDiagnostics"));
+const LeftoverVideos = lazy(() => import("./LeftoverVideos"));
+const TimingDiagnostics = lazy(() => import("./TimingDiagnostics"));
+
 interface Props {
   settings: Settings;
-  checkModels: boolean;
+  checkModels?: boolean;
   /**
    * setState と同じ形にしてある。モデル一覧の取得は非同期で、
    * その間に利用者が別の項目を編集しうるため、更新関数を渡せる必要がある。
@@ -125,8 +130,8 @@ export default function SettingsPanel({ settings, onChange, onClose, checkModels
     value: Settings["prompt"][K],
   ) => onChange({ ...settings, prompt: { ...settings.prompt, [key]: value } });
 
-  const setDsp = <K extends keyof Settings["dsp"]>(key: K, value: Settings["dsp"][K]) =>
-    onChange({ ...settings, dsp: { ...settings.dsp, [key]: value } });
+  const [opened, setOpened] = useState<Record<string, true>>({});
+  const open = (name: string) => (event: { currentTarget: HTMLDetailsElement }) => { if (event.currentTarget.open) setOpened(previous => ({ ...previous, [name]: true })); };
 
   return (
     <div className="card">
@@ -196,7 +201,7 @@ export default function SettingsPanel({ settings, onChange, onClose, checkModels
 
       <h3>番組の個性</h3>
       <label>
-        番組名(MP3 のカバー画像にも入ります)
+        番組名(文章とショート動画に入ります)
         <input
           type="text"
           value={settings.prompt.showName}
@@ -233,7 +238,7 @@ export default function SettingsPanel({ settings, onChange, onClose, checkModels
       </p>
 
       <label>
-        話し手と、想定している聴き手(次のお題の提案に効きます)
+        話し手と、想定している聴き手
         <input
           type="text"
           value={settings.prompt.audience}
@@ -242,7 +247,7 @@ export default function SettingsPanel({ settings, onChange, onClose, checkModels
         />
       </label>
       <p className="muted">
-        「次の回」でお題を考えるときに使います。年代や暮らしぶりが分かると、
+        概要欄の語り口と、履歴の「次の回のお題」に使います。年代や暮らしぶりが分かると、
         <strong>同年代の人が引っかかる入り口</strong>を選びやすくなります。
       </p>
 
@@ -314,122 +319,18 @@ export default function SettingsPanel({ settings, onChange, onClose, checkModels
         />
       </label>
 
-      <label className="check">
-        <input
-          type="checkbox"
-          checked={settings.prompt.generateSocial}
-          onChange={(e) => setPrompt("generateSocial", e.target.checked)}
-        />
-        SNS告知文(X / Instagram / メール)も生成する
-      </label>
-
-      {/*
-        ここから下は、一度決めたら滅多に触らない。開いたままだと、
-        初めて開いた人は「キーを入れて音声を選ぶ」までに 15 個以上の
-        入力を見ることになる。畳んでおいて、必要なときだけ開く。
-      */}
-      <details className="fold section-fold">
-        <summary>見た目・従来の複数トラック合成設定</summary>
-
-      <h3>見た目</h3>
       <label>
-        アクセント色
-        <input
-          type="color"
-          value={settings.accentColor}
-          onChange={(e) => onChange({ ...settings, accentColor: e.target.value })}
-        />
-      </label>
-      <p className="muted">
-        MP3 のカバー画像と、切り抜き動画の差し色です。毎回同じ色にしておくと、
-        並んだときに番組として見分けやすくなります。
-      </p>
-
-      <p className="muted">以下は任意の複数トラック合成専用です。通常制作は元音声を保持し、AI用軽量化だけを行います。</p>
-      <h3>書き出し</h3>
-      <label className="check">
-        <input
-          type="checkbox"
-          checked={settings.mono}
-          onChange={(e) => onChange({ ...settings, mono: e.target.checked })}
-        />
-        モノラルで書き出す(トーク番組の標準。処理が約1.7倍速く、ファイルも半分)
-      </label>
-      <label>
-        ビットレート: {settings.bitrate} kbps
-        <input
-          type="range"
-          min={64}
-          max={192}
-          step={32}
-          value={settings.bitrate}
-          onChange={(e) => onChange({ ...settings, bitrate: Number(e.target.value) })}
-        />
-      </label>
-      <p className="muted">
-        会話中心なら 96kbps モノラルで十分な音質です。音楽や環境音を聴かせたい回はステレオ・高ビットレートにしてください。
-      </p>
-
-      <h3>音声処理</h3>
-      <label className="check">
-        <input
-          type="checkbox"
-          checked={settings.dsp.highPass}
-          onChange={(e) => setDsp("highPass", e.target.checked)}
-        />
-        低域カット(空調音・机の振動などのゴロつきを除去)
-      </label>
-      <label className="check">
-        <input
-          type="checkbox"
-          checked={settings.dsp.noiseReduction}
-          onChange={(e) => setDsp("noiseReduction", e.target.checked)}
-        />
-        ノイズ低減(ファンの音などの定常ノイズを抑える)
-      </label>
-      <label className="check">
-        <input
-          type="checkbox"
-          checked={settings.dsp.perChannelNoise}
-          onChange={(e) => setDsp("perChannelNoise", e.target.checked)}
-        />
-        2人を別マイクで左右に分けて録っている(チャンネルごとに独立してノイズ低減)
-      </label>
-      <p className="muted">
-        話していない人のマイクの環境音を個別に抑えられます。左右で同じ音を録っている素材で有効にすると定位が崩れるため、別マイクのときだけ入れてください。
-      </p>
-
-      <label className="check">
-        <input
-          type="checkbox"
-          checked={settings.dsp.levelSpeech}
-          onChange={(e) => setDsp("levelSpeech", e.target.checked)}
-        />
-        <span>
-          声の大きさを揃える
-          <br />
-          <span className="muted">
-            1本にまとまった録音で<strong>2人の声量が違う</strong>とき、小さいほうを持ち上げて
-            揃えます。同じ人でもマイクから離れた区間は持ち上がります(最大 ±12dB)。
-            沈黙では動かさないので、環境音だけが大きくなることはありません。
-          </span>
-        </span>
+        ショート動画の差し色
+        <input type="color" value={settings.accentColor} onChange={(e) => onChange({ ...settings, accentColor: e.target.value })} />
       </label>
 
-      <label className="check">
-        <input
-          type="checkbox"
-          checked={settings.dsp.trimSilence}
-          onChange={(e) => setDsp("trimSilence", e.target.checked)}
-        />
-        無音カット(1秒を超える沈黙を詰める)
-      </label>
-      <p className="muted">
-        複数トラック合成では音量の正規化を適用します。処理はすべて端末内で行われ、音声がサーバーに送られることはありません(生成時のみ Gemini に送信)。
-      </p>
+      <details className="fold section-fold" onToggle={open("budget")}>
+        <summary>Geminiの利用量と予算</summary>
+        {opened.budget && <Suspense fallback={<p className="muted">読み込み中…</p>}><BudgetPanel /></Suspense>}
       </details>
-
-      <TimingDiagnostics />
+      <LegacyData />
+      <Suspense fallback={null}><LeftoverVideos /></Suspense>
+      <Suspense fallback={null}><ReliabilityDiagnostics /><TimingDiagnostics /></Suspense>
       <ErrorLog />
 
       <button className="primary" onClick={onClose}>
