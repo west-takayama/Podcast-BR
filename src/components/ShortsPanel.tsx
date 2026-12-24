@@ -1155,7 +1155,7 @@ export default function ShortsPanel({ settings, previousTitles, onModelChanged, 
       {creating && copyError && <div className="error" role="alert">⚠️ {copyError}</div>}
       {creating && meta && <EpisodeText meta={meta} chosenTitle={chosenTitle} chapterNote={chapterNote}
         unverified={analysisRef.current ? unverified([...meta.titles, meta.description], [...analysisRef.current.facts, analysisRef.current.summary ?? "",
-          ...(analysisRef.current.topics ?? []).map(topic => topic.label), cast, settings.prompt.showName, settings.prompt.showContext, settings.prompt.glossary, settings.prompt.fixedFooter, ...previousTitles]) : []}
+          ...(analysisRef.current.topics ?? []).map(topic => topic.label), cast, settings.prompt.showName, settings.prompt.showContext, settings.prompt.glossary, settings.prompt.fixedFooter]) : []}
         onChooseTitle={title => { setChosenTitle(title); if (newEpisodeId.current) void updateEpisode(newEpisodeId.current, { chosenTitle: title }); }}
         onEdit={editMeta} cast={cast}
         onCastChange={next => { onCastChange?.(next); if (newEpisodeId.current) void updateEpisode(newEpisodeId.current, { cast: next.trim() || undefined }); }} />}

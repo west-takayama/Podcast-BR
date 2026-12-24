@@ -83,7 +83,8 @@ run(async (browser, port) => {
   ctx.on("page", page => page.on("console", m => { if (m.type() === "error" || (m.type() === "warning" && /React|Warning/.test(m.text()))) problems.add("console: " + m.text().slice(0, 200)); }));
   // 本物の応答は部品が複数に分かれて返ることがある。その形で返す
   const twoParts = data => ({ candidates: [{ content: { parts: [{ text: "" }, { text: JSON.stringify(data) }] } }] });
-  const log = await mockGemini(ctx, Object.fromEntries(["analysis", "copy", "captions", "transcript", "topics"].map(kind => [kind, () => twoParts(samples[kind])])));
+  let copy = samples.copy;
+  const log = await mockGemini(ctx, { ...Object.fromEntries(["analysis", "captions", "transcript", "topics"].map(kind => [kind, () => twoParts(samples[kind])])), copy: () => twoParts(copy) });
   const first = await ctx.newPage();
   first.on("pageerror", e => problems.add("例外: " + e.message));
   const check = async (page, name) => {
@@ -126,6 +127,25 @@ run(async (browser, port) => {
   assert.ok(log.of("copy").every(g => !g.parts.some(part => part.file_data)), "copy never re-sends audio");
   assert.match(log.of("copy")[1].text, /今回の出演者: たかやま・にし/);
   await page.getByText(/2件の発言/).waitFor();
+  // 過去の回の題名にある数字が今回の文章に紛れたら、確認を促す
+  assert.equal(await page.getByText("音声で確認できなかった表現があります").count(), 0);
+  const pastEpisode = change => page.evaluate(change => new Promise((resolve, reject) => {
+    const open = indexedDB.open("podcast-br");
+    open.onsuccess = () => {
+      const tx = open.result.transaction("episodes", "readwrite"), store = tx.objectStore("episodes");
+      if (change === "add") store.put({ id: "past", createdAt: 1, fileName: "past.wav", durationSec: 60, removedSec: 0, chosenTitle: "27歳の転職", meta: { titles: ["27歳の転職"], description: "", chapters: [], hashtags: [], keywords: [] } });
+      else store.delete("past");
+      tx.oncomplete = () => { open.result.close(); resolve(); }; tx.onerror = reject;
+    };
+  }), change);
+  await pastEpisode("add");
+  await nav(page, "ショート"); await nav(page, "作成");
+  copy = { ...samples.copy, titles: ["27歳の収録機材", ...samples.copy.titles.slice(1)] };
+  await page.getByRole("button", { name: "🔄 文章を作り直す" }).click();
+  await page.getByText("★ 27歳の収録機材").waitFor();
+  assert.match(log.of("copy").at(-1).text, /27歳の転職/);
+  assert.match(await page.getByRole("note").filter({ hasText: "音声で確認できなかった" }).innerText(), /27歳/);
+  await pastEpisode("remove");
   await toShorts(page);
   await check(page, "ショート");
 

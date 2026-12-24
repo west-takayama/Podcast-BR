@@ -956,7 +956,8 @@ ${glossary?.trim() ? `音声と一致するときだけ使う表記: ${glossary.
         }
         if (error instanceof TypeError) {
           diagnostic.issue = "network";
-          throw new CaptionRequestError("network", "Geminiとの通信が切断されました。接続を確認してください。", 1500);
+          // 有料の設定では、課金されたか分からない要求を自動で繰り返さない
+          throw new CaptionRequestError("network", "Geminiとの通信が切断されました。接続を確認してください。", await isPaidGeminiConfigured() ? undefined : 1500);
         }
         diagnostic.issue = "unknown";
         throw new CaptionRequestError("unknown", "字幕処理を完了できませんでした。再試行してください。");
@@ -1101,8 +1102,9 @@ async function callWithModelFallback(
     }
     for (const alt of alternatives) {
       onStatus(`${model} が${reason} ${alt} で試します…`);
-      const retried = await call(alt).catch(error => {
-        if (error instanceof BudgetError) throw error;
+      const retried = await call(alt).catch(async error => {
+        // 有料の設定では、移った先で返事が途切れたら止める。課金が分からないまま次のモデルへは頼まない
+        if (error instanceof BudgetError || await isPaidGeminiConfigured()) throw error;
         return null;
       });
       if (retried?.ok) {

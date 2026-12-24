@@ -269,6 +269,9 @@ function makeWav(bits: 16 | 24 | 32, float: boolean, channels: number, seconds =
     check("無い数字を拾う", unverified(["25歳の上京"], evidence).join() === "25歳");
     check("言っていない引用を拾う", unverified(["「東京なんて大嫌いだった」と語る"], evidence).length === 1);
     check("無い英字の固有名詞を拾う", unverified(["PayPayに驚く"], evidence).join() === "PayPay");
+    check("1桁でも金額と年数は拾う", unverified(["家賃8万円で5年間"], evidence).join() === "8万,5年", unverified(["家賃8万円で5年間"], evidence));
+    check("漢数字も同じ数として比べる", unverified(["十八歳の上京。三十年前"], evidence).join() === "三十年", unverified(["十八歳の上京。三十年前"], evidence));
+    check("ふつうの言い回しは拾わない", unverified(["この一年を二人で十分に振り返る。三代目の1人と、2回の失敗"], evidence).length === 0, unverified(["この一年を二人で十分に振り返る。三代目の1人と、2回の失敗"], evidence));
     check("聴きどころの数え方は拾わない", unverified(["3つの聴きどころ。「上京」の話"], evidence).length === 0);
     check("根拠が無ければ判定しない", unverified(["25歳"], []).length === 0);
   }

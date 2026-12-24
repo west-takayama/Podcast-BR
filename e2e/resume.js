@@ -5,7 +5,7 @@
 //  D) 返事待ちで圏外 → 戻るまで待ち、一度だけ頼み直す。有料の設定では頼み直さない
 //  E) 文字起こしが長くて切れた → 途中までを残し、続きから作る
 const assert = require("node:assert/strict");
-const { answer, mockGemini, nav, openStudio, pick, run, phone, samples } = require("./studio");
+const { answer, mockGemini, nav, openStudio, pick, run, phone, samples, toShorts } = require("./studio");
 
 const done = page => page.getByRole("button", { name: /録音は準備で決まる/ }).first().waitFor({ timeout: 40000 });
 const gone = { status: 403, json: { error: { code: 403, message: "You do not have permission to access the File mock or it may not exist.", status: "PERMISSION_DENIED" } } };
@@ -15,15 +15,28 @@ const reopen = async page => {
   await page.reload();
   await page.getByRole("button", { name: "続きから再開する" }).click();
 };
+/** 課金方式を「後払い」にして開き直す。 */
+const payAsYouGo = async page => {
+  await page.evaluate(() => new Promise(resolve => {
+    const r = indexedDB.open("podcast-br-budget-v1");
+    r.onsuccess = () => {
+      const tx = r.result.transaction("budget", "readwrite"), store = tx.objectStore("budget"), q = store.get("state");
+      q.onsuccess = () => store.put({ entries: [], operating: [], actual: {}, ...q.result, settings: { taxPercent: 10, fxMarginPercent: 5, planned: 0, mode: "postpaid", usdJpy: 150 } }, "state");
+      tx.oncomplete = () => { r.result.close(); resolve(); };
+    };
+  }));
+  await page.evaluate(() => localStorage.setItem("podcast-br-settings", JSON.stringify({ ...JSON.parse(localStorage.getItem("podcast-br-settings")), model: "gemini-2.5-flash" })));
+  await page.reload();
+};
 const seconds = value => `${String(Math.floor(value / 60)).padStart(2, "0")}:${String(value % 60).padStart(2, "0")}`;
 
 run(async (browser, port) => {
-  const scenario = async (name, handlers, body) => {
+  const scenario = async (name, handlers, body, models) => {
     const started = Date.now();
     const ctx = await browser.newContext(phone);
     try {
       await ctx.addInitScript(countWorkers);
-      const log = await mockGemini(ctx, handlers);
+      const log = await mockGemini(ctx, handlers, models);
       const { page, errors } = await openStudio(ctx, port);
       await body(page, log, ctx);
       assert.deepEqual(errors, []);
@@ -82,19 +95,24 @@ run(async (browser, port) => {
     }),
     // 有料の設定では、課金されたか分からない要求を自動で繰り返さない
     scenario("有料の設定", { analysis: () => "drop" }, async (page, log) => {
-      await page.evaluate(() => new Promise(resolve => {
-        const r = indexedDB.open("podcast-br-budget-v1");
-        r.onsuccess = () => {
-          const tx = r.result.transaction("budget", "readwrite"), store = tx.objectStore("budget"), q = store.get("state");
-          q.onsuccess = () => store.put({ entries: [], operating: [], actual: {}, ...q.result, settings: { taxPercent: 10, fxMarginPercent: 5, planned: 0, mode: "postpaid", usdJpy: 150 } }, "state");
-          tx.oncomplete = () => { r.result.close(); resolve(); };
-        };
-      }));
-      await page.evaluate(() => localStorage.setItem("podcast-br-settings", JSON.stringify({ ...JSON.parse(localStorage.getItem("podcast-br-settings")), model: "gemini-2.5-flash" })));
-      await page.reload();
+      await payAsYouGo(page);
       await pick(page);
       assert.match(await page.locator(".error").innerText({ timeout: 40000 }), /通信が切れました/);
       assert.equal(log.of("analysis").length, 1, "a possibly billed request is never repeated on its own");
+    }),
+    // 混雑で別のモデルへ移った先でも同じ。課金が分からないまま、次のモデルへは頼まない
+    scenario("有料の設定・移った先で切れた", { analysis: ({ model }) => model === "gemini-2.5-flash" ? { status: 503, json: { error: { message: "overloaded" } } } : "drop" }, async (page, log) => {
+      await payAsYouGo(page);
+      await pick(page);
+      assert.match(await page.locator(".error").innerText({ timeout: 40000 }), /通信が切れました/);
+      assert.equal(log.of("analysis").filter(request => request.model !== "gemini-2.5-flash").length, 1, "one possibly billed request, then the choice is the user's");
+    }, ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3.1-flash-lite"]),
+    scenario("有料の設定・字幕で切れた", { captions: () => "drop" }, async (page, log) => {
+      await payAsYouGo(page);
+      await pick(page); await done(page); await toShorts(page);
+      await page.getByRole("button", { name: "先に字幕を作って確認する" }).click();
+      assert.match(await page.locator(".error").innerText({ timeout: 40000 }), /通信が切断されました/);
+      assert.equal(log.of("captions").length, 1, "captions are not repeated on their own either");
     }),
     // 素材は18秒ほどなので、長さだけを長い回に見せかける
     scenario("文字起こしが切れた", { transcript: ({ count }) => {
