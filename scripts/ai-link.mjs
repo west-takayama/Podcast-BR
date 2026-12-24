@@ -10,7 +10,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
-export const DIRECTIVE = "A00-指示", URGENT = "優先";
+export const DIRECTIVE = "A00-指示", PROPOSAL = "Work-提案", URGENT = "優先";
 /** 状態と、Issue に付ける印。 */
 export const STATES = { 着手: "着手", 途中: "着手", 完了: "完了報告", 差し戻し: "差し戻し", 承認待ち: "承認待ち", 返信: null };
 const STATE_LABELS = [...new Set(Object.values(STATES).filter(Boolean))];
@@ -40,6 +40,8 @@ export function triage(items, owner) {
   for (const item of items) {
     const byOwner = item.author === owner;
     const directive = !item.isPR && item.labels.includes(DIRECTIVE);
+    // 提案は指示ではない。採るかどうかを開発側で決めて返信する
+    const proposal = !item.isPR && !directive && item.labels.includes(PROPOSAL);
     if (!byOwner) { if (!item.isPR) ignored++; continue; }
     const version = digest(item.body);
     const marks = item.comments.filter(c => c.author === owner).map(c => readMark(c.body)).filter(Boolean);
@@ -60,9 +62,14 @@ export function triage(items, owner) {
         const attempts = same.filter(mark => mark.state === "着手").length;
         work.push({ ...base, kind: attempts > MAX_ATTEMPTS ? "行き詰まり" : "続き", state, attempts });
       }
+    } else if (proposal && !marks.some(mark => mark.version === version)) {
+      work.push({ ...base, kind: "技術提案", body: item.body, replies });
+    } else if (proposal && !replies.length) {
+      const last = marks.at(-1).state, attempts = marks.filter(mark => mark.version === version && mark.state === "着手").length;
+      if (last === "着手" || last === "途中") work.push({ ...base, kind: attempts > MAX_ATTEMPTS ? "行き詰まり" : "続き", state: last, attempts });
     } else if (replies.length && (item.isPR || marks.length)) work.push({ ...base, kind: item.isPR ? "PRへの指摘" : "返信", replies });
   }
-  const rank = item => (item.kind === "行き詰まり" ? 100 : 0) + (item.urgent ? 0 : 10) + ({ 続き: 0, PRへの指摘: 1, 返信: 2, 改訂された指示: 3, 新しい指示: 4 }[item.kind] ?? 5);
+  const rank = item => (item.kind === "行き詰まり" ? 100 : 0) + (item.urgent ? 0 : 10) + ({ 続き: 0, PRへの指摘: 1, 返信: 2, 改訂された指示: 3, 新しい指示: 4, 技術提案: 5 }[item.kind] ?? 6);
   return { work: work.sort((a, b) => rank(a) - rank(b) || a.number - b.number), ignored };
 }
 

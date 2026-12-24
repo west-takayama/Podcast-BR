@@ -28,9 +28,9 @@ run(async (browser, port) => {
       await body(page, log, ctx);
       assert.deepEqual(errors, []);
       console.log(`  ok   ${name} (${Math.round((Date.now() - started) / 1000)}秒)`);
-    } catch (error) { error.message = `${name}: ${error.message}`; throw error; } finally { await ctx.close(); }
+    } catch (error) { failed.push(name); console.log(`  NG   ${name}: ${String(error.message).split("\n")[0]}`); } finally { await ctx.close(); }
   };
-  const never = new Promise(() => {});
+  const never = new Promise(() => {}), failed = [];
   await Promise.all([
     scenario("分析中に閉じた", { analysis: ({ count }) => count === 1 ? never : undefined }, async (page, log) => {
       await pick(page);
@@ -118,5 +118,6 @@ run(async (browser, port) => {
       assert.equal(log.uploads.length, 1);
     }),
   ]);
+  assert.deepEqual(failed, []);
   console.log("OK: 閉じた画面・消えた音声・圏外・長い文字起こしからの続き");
 });

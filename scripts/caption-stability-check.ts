@@ -135,3 +135,22 @@ try {
   assert.equal(getTimings().at(-1)?.caption?.issue, "cancelled");
   console.log("caption-stability: OK");
 } finally { globalThis.fetch = original; }
+
+// FLAC を受け付けないモデルでは、同じ音を WAV で頼み直し、以後は最初から WAV で送る
+{
+  const types: string[] = [];
+  const fetchBefore = globalThis.fetch;
+  globalThis.fetch = async (_, init) => {
+    const type = JSON.parse(String(init?.body)).contents[0].parts[0].inline_data.mime_type as string;
+    types.push(type);
+    return type === "audio/flac" ? new Response('{"error":{"message":"Unsupported MIME type: audio/flac"}}', { status: 400 }) : valid();
+  };
+  try {
+    const ask = () => transcribeRange({ apiKey: "private-test-key", model: "gemini-3.5-flash-lite", durationMs: 30_000, audio: { wav: pcm(30) }, getWav: async () => pcm(30), onStatus: () => {} });
+    assert.equal((await ask()).length, 1);
+    assert.deepEqual(types, ["audio/flac", "audio/wav"]);
+    assert.equal((await ask()).length, 1);
+    assert.deepEqual(types.slice(2), ["audio/wav"], "二度は試さない");
+  } finally { globalThis.fetch = fetchBefore; }
+  console.log("caption audio format fallback: OK");
+}
