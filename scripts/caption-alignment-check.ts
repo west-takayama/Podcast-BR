@@ -72,3 +72,30 @@ assert.equal(readEpisodeDraft("archived-test", "original", "[13,15]"), undefined
 console.log("archived captions and exact-range episode cache: OK");
 
 assert.equal(readEpisodeDraft("archived-test", "replacement", "[12,15]"), undefined);
+
+// 長い発言は、言葉を変えずに読みやすい長さへ分ける
+const { PAGE_CHARS, pagesOf, phrases, splitText } = await import("../src/lib/video/captionPages");
+const long = "正直に言うと、お金のことしか考えていなかったんです。次の日、いつもの電車に乗れなかったんですよ。駅のベンチに座って、二時間ぐらい空を見ていました。";
+assert.equal(splitText(long).join(""), long);
+assert.ok(splitText(long).every(part => part.length <= PAGE_CHARS && part.endsWith("。")));
+const flat = "それでやっぱり仕事を続けるかどうかをずっと考えていたんだけど結局答えが出なくてそのまま三年たってしまったという感じですね";
+assert.equal(splitText(flat).join(""), flat);
+assert.ok(splitText(flat).every(part => part.length <= PAGE_CHARS), "句読点が無くても分ける");
+assert.equal(phrases(long).join(""), long);
+assert.deepEqual(splitText("短い発言です。"), ["短い発言です。"]);
+const paged = pagesOf(long, 1000, 13000, [{ startMs: 4700, endMs: 5100 }, { startMs: 5300, endMs: 5330 }]);
+assert.equal(paged[0].startMs, 1000);
+assert.equal(paged[paged.length - 1].endMs, 13000);
+assert.ok(paged.every((page, i) => page.endMs - page.startMs >= 700 && (!i || page.startMs === paged[i - 1].endMs)), "重ならず、すき間も空かない");
+assert.equal(paged[1].startMs, 5100, "声の切れ目に合わせる");
+assert.equal(pagesOf(long, 0, 1500).length, 1, "短すぎる時間には詰め込まない");
+// 終わりの時刻が無い発言は、息継ぎでは消さず、声が止まるところまで出す
+const open = (text: string, startMs: number): CaptionCue => ({ startMs, endMs: null, text, speakerId: "A", emphasis: [], needsReview: true });
+const speech = [{ startMs: 1000, endMs: 4000 }, { startMs: 4300, endMs: 9000 }, { startMs: 10000, endMs: 10600 }];
+const ended = alignCues([open(long, 1000), open("はい", 10000)], speech, 60_000);
+assert.deepEqual(ended.map(cue => [cue.startMs, cue.endMs]), [[1000, 9000], [10000, 10600]]);
+assert.deepEqual(ended[0].gaps, [{ startMs: 4000, endMs: 4300 }]);
+const music = alignCues([open("はい", 1000)], [{ startMs: 1000, endMs: 30_000 }], 60_000);
+assert.ok(music[0].endMs! <= 4000, "音楽が続いても、短い返事を出し続けない");
+assert.equal(alignCues([open("はい", 1000)], [], 60_000)[0].endMs, 2200, "声の位置が分からなければ文字数から");
+console.log("caption pages and open-ended speech: OK");

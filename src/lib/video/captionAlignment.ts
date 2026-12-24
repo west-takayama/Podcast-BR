@@ -1,3 +1,5 @@
+import { spokenWeight } from "./captionPages";
+
 /** Subtitle boundaries use integer milliseconds elapsed from the first sample of the clip. */
 export interface CaptionCue {
   startMs: number | null;
@@ -8,6 +10,8 @@ export interface CaptionCue {
   text: string;
   emphasis: string[];
   needsReview: boolean;
+  /** この発言の中にある声の切れ目。長い発言を何枚かに分けるときに使う。 */
+  gaps?: SpeechSpan[];
 }
 
 export interface SpeechSpan { startMs: number; endMs: number }
@@ -65,6 +69,25 @@ function nearbyEdge(ms: number, edges: number[]): number | null {
 }
 
 export function alignCues(input: CaptionCue[], activity: SpeechSpan[], durationMs: number, preserveUnknown = false): CaptionCue[] {
+  const quiet = activity.slice(1).map((run, i) => ({ startMs: activity[i].endMs, endMs: run.startMs }));
+  return alignTimes(input, activity, durationMs, preserveUnknown).map(cue => {
+    const { startMs, endMs } = cue;
+    const gaps = startMs === null || endMs === null ? [] : quiet.filter(gap => gap.startMs > startMs && gap.endMs < endMs);
+    return gaps.length ? { ...cue, gaps } : cue;
+  });
+}
+
+/**
+ * 終わりの時刻が無い発言の、終わりの見当。
+ * 次の発言までの間で、声が最後に止まるところ。文字数から見て長すぎる分は、別の音とみなして含めない。
+ */
+function speechEnd(cue: CaptionCue, startMs: number, limitMs: number, activity: SpeechSpan[]): number {
+  const longest = startMs + 1500 + spokenWeight(cue.text) * 260;
+  const last = activity.filter(run => run.endMs > startMs && run.startMs < Math.min(limitMs, longest)).pop();
+  return Math.min(last?.endMs ?? startMs + Math.max(1200, spokenWeight(cue.text) * 140), limitMs, longest);
+}
+
+function alignTimes(input: CaptionCue[], activity: SpeechSpan[], durationMs: number, preserveUnknown: boolean): CaptionCue[] {
   const cues = input.slice().sort((a, b) => (a.startMs ?? Infinity) - (b.startMs ?? Infinity));
   const starts = activity.map(run => run.startMs);
   const ends = activity.map(run => run.endMs);
@@ -84,8 +107,7 @@ export function alignCues(input: CaptionCue[], activity: SpeechSpan[], durationM
       (previous?.endMs == null || previous.endMs <= snapStart || previous.endMs <= start);
     const startMs = startIsAnchored ? snapStart : start;
     if (end === null || end <= start || end > durationMs) {
-      const run = activity.find(span => span.startMs <= startMs && span.endMs > startMs);
-      const estimated = Math.min(run?.endMs ?? Infinity, startMs + 1200, nextStart, durationMs);
+      const estimated = speechEnd(cue, startMs, Math.min(nextStart, durationMs), activity);
       return { ...cue, startMs, endMs: estimated > startMs ? estimated : null, needsReview: true };
     }
     const snapEnd = nearbyEdge(end, ends);

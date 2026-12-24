@@ -32,7 +32,7 @@ import {
 import { chooseClipCapability, type ClipCapability } from "./capability";
 export type { ClipCapability } from "./capability";
 import { retroVideo, snsVideo, shortHeight, type ShortResolution } from "./profiles";
-import { wrapJapanese } from "./wrap";
+import { wrapJapanese, wrapPhrases } from "./wrap";
 
 /** 縦型ショートの標準寸法。TikTok / Reels / Shorts すべてこれで通る。 */
 export const CLIP_WIDTH = 1080;
@@ -448,7 +448,8 @@ function fittedText(
   for (let i = 0; i < 20; i++) {
     font = `bold ${size}px ${FONT_STACK}`;
     ctx.font = font;
-    lines = wrapJapanese(ctx, text, width);
+    lines = wrapPhrases(ctx, text, width);
+    if (lines.length > maxLines) lines = wrapJapanese(ctx, text, width); // 縮めるよりは、語の途中で折る
     if (lines.length <= maxLines) break;
     size = Math.round(size * 0.92);
   }
