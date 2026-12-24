@@ -22,6 +22,7 @@ const BUILT = [
   "unified-production", // 作成からショートの書き出しまで通し
   "screens",            // 4画面の巡回と寸法
   "recovery",           // 混雑・上限・壊れた応答からの復帰
+  "resume",             // 通信切れ・途中で閉じた画面からの続き
   "archive",            // 履歴の回からショートを作る
   "shorts-batch",       // まとめて書き出し・取り消し・再試行
   "drive-save",         // Drive の候補保存

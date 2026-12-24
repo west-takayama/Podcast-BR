@@ -8,7 +8,7 @@ const modulePath = process.env.GEMINI_MODULE ? pathToFileURL(process.env.GEMINI_
 const { uploadEpisodeAudio, findClips } = await import(modulePath) as typeof import("../src/lib/gemini");
 mock.timers.enable({ apis: ["setTimeout"] });
 
-let kbps = 0, dropAt = Infinity, stallAt = Infinity, sends = 0;
+let kbps = 0, dropAt = Infinity, drops = 0, stallAt = Infinity, sends = 0;
 class FakeXhr {
   timeout = 0; status = 0; responseText = "";
   upload: { onprogress?: (e: unknown) => void } = {};
@@ -23,7 +23,7 @@ class FakeXhr {
     let loaded = 0;
     const step = () => {
       if (this.done || loaded >= stallAt) return;
-      if (loaded >= dropAt) { dropAt = Infinity; return this.end(() => this.onerror?.()); }
+      if (loaded >= dropAt) { if (--drops <= 0) dropAt = Infinity; return this.end(() => this.onerror?.()); }
       loaded = Math.min(body.byteLength, loaded + kbps * 125 * 5);
       this.upload.onprogress?.({ lengthComputable: true, loaded, total: body.byteLength });
       if (loaded < body.byteLength) return void setTimeout(step, 5000);
@@ -60,20 +60,29 @@ await check("60分の回を上り 0.8Mbps で送り切る", async () => {
   assert.equal(error, undefined, `${seconds}秒で失敗: ${error?.message}`);
   return `${seconds}秒`;
 });
-await check("まったく進まなくなったら90秒で切り上げる", async () => {
-  kbps = 800; stallAt = 3_000_000;
+await check("まったく進まなくなったら90秒で切り上げ、一度だけ送り直す", async () => {
+  kbps = 800; stallAt = 3_000_000; sends = 0;
   const { error, seconds } = await upload();
   stallAt = Infinity;
   assert.equal(error?.name, "TimeoutError", `${seconds}秒 ${error?.message}`);
-  assert.ok(seconds < 130, `${seconds}秒`);
-  return `${seconds}秒`;
+  assert.equal(sends, 2); assert.ok(seconds < 260, `${seconds}秒`);
+  return `${sends}回、合わせて${seconds}秒`;
 });
-await check("一瞬切れても一度だけ送り直す", async () => {
-  kbps = 8000; dropAt = 5_000_000; sends = 0;
+await check("止まっても、送り直しが通れば続く", async () => {
+  kbps = 8000; stallAt = 3_000_000; sends = 0;
+  setTimeout(() => { stallAt = Infinity; }, 60_000);
   const { error } = await upload();
-  assert.equal(error, undefined, error?.message);
-  assert.equal(sends, 2);
+  assert.equal(error, undefined, error?.message); assert.equal(sends, 2);
   return "2回目で成功";
+});
+await check("3回続けて切れても送り切る。4回目であきらめる", async () => {
+  kbps = 8000; sends = 0; dropAt = 5_000_000; drops = 3;
+  const { error } = await upload();
+  assert.equal(error, undefined, error?.message); assert.equal(sends, 4);
+  sends = 0; dropAt = 5_000_000; drops = 9;
+  assert.match((await upload()).error?.message ?? "", /接続できません/); assert.equal(sends, 4);
+  dropAt = Infinity; drops = 0;
+  return "4回目で成功";
 });
 await check("取り消しはすぐ効き、送り直さない", async () => {
   kbps = 800; sends = 0;

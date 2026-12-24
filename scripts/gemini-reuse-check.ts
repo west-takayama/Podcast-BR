@@ -13,9 +13,10 @@ class MockXHR {
   status = 200;
   responseText = JSON.stringify({file: {...source, state: 'ACTIVE'}});
   onload?: () => void;
+  onloadend?: () => void;
   open() {}
   setRequestHeader() {}
-  send() { uploads++; queueMicrotask(() => this.onload?.()); }
+  send() { uploads++; queueMicrotask(() => { this.onload?.(); this.onloadend?.(); }); }
   abort() {}
 }
 try {

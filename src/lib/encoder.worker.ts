@@ -60,7 +60,8 @@ async function forAi(file: File): Promise<void> {
   await writing;
 
   const aiMp3 = await stream.finish();
-  self.postMessage({ type: "done", aiMp3, durationSec: frames / outRate, pauses: pauses.result() }, [aiMp3]);
+  const levels = pauses.allLevels();
+  self.postMessage({ type: "done", aiMp3, durationSec: frames / outRate, pauses: pauses.result(), levels }, [aiMp3, levels.buffer]);
 }
 
 /** 音を変えずに MP3 にする(CONNECT の制作指示で使う)。 */

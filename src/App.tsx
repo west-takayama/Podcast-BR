@@ -64,6 +64,8 @@ export default function App() {
       productionRef.current = next;
       setProduction(next);
       setProductionError("");
+      // 空きが減ったときに、ブラウザーが制作の途中を消さないよう頼む。断られても動作は変わらない
+      void navigator.storage?.persist?.().catch(() => {});
       sourceWrites.current = sourceWrites.current.then(() => saveProductionSource(next, "original")).catch(() => {
         setProductionError("素材を端末に保存できませんでした。この画面が開いている間は制作を続けられます。");
       });

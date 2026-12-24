@@ -78,10 +78,11 @@ const candidates = {
       if (parts[0].inline_data) {
         inlineRequests++;
         assert.equal(req.headers()["x-goog-api-key"], "AIzaMOCK");
-        assert.equal(parts[0].inline_data.mime_type, "audio/wav");
-        const wav = Buffer.from(parts[0].inline_data.data, "base64");
-        assert.equal(wav.toString("ascii", 0, 4), "RIFF");
-        assert.equal(wav.length, 960044);
+        assert.equal(parts[0].inline_data.mime_type, "audio/flac");
+        const flac = Buffer.from(parts[0].inline_data.data, "base64");
+        assert.equal(flac.toString("ascii", 0, 4), "fLaC");
+        assert.ok(Math.abs(flac.readUInt32BE(22) - 480000) < 16000, "30 seconds at 16 kHz, give or take the pause it was aligned to");
+        assert.ok(flac.length < 960044 * 0.7, `lossless compression: ${flac.length} bytes`);
         return route.fulfill({ json: answer({ segments: [
           { startMs: 500, endMs: 1400, text: "インライン字幕", speaker: "A", needsReview: false },
         ] }) });

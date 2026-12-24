@@ -6,7 +6,7 @@ CEO: たそ ／ 統括: A00・ChatGPT ／ 開発: A05・Claude Code ／ 独立�
 ## 再開するとき（ここから読む）
 
 - 作業ブランチ: `claude/podcast-tool-design-90xzf5`。**ここ以外へ push しない。main へマージしない**（main は自動で公開される）。
-- 実行中の印: `Lock: なし`
+- 実行中の印: `Lock: 2026-12-24T01:00Z session_01MMBvrhGUEASYtG8Ez1GVZN`
   - 着手したら `Lock: <開始UTC> <セッションID>` に書き換えて push し、ターンの終わりに `なし` へ戻す。
   - 別セッションの印が6時間以内なら、何もせず終わる（重複実行の防止）。
 - 手順

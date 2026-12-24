@@ -45,6 +45,7 @@ async function mockGemini(ctx, handlers = {}, models = ["gemini-3-flash"]) {
     log.generations.push({ kind, parts, text, model: /models\/([^:]+):/.exec(url)?.[1] });
     const handler = handlers[kind];
     const value = typeof handler === "function" ? await handler({ parts, text, model: log.generations.at(-1).model, count: log.generations.filter(g => g.kind === kind).length }) : handler;
+    if (value === "drop") return route.abort("connectionreset").catch(() => {}); // 通信が切れた
     if (value?.status) return route.fulfill({ status: value.status, json: value.json });
     return route.fulfill({ json: value?.candidates ? value : answer(value ?? samples[kind] ?? {}) });
   });

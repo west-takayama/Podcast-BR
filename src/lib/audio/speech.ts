@@ -1,7 +1,8 @@
 // AI に聴かせる音声を作るための最小限の部品。
 // 配信用の整音(ラウドネス・ノイズ・音量合わせ)は AUDIO が担うので、ここには無い。
 
-const FRAME_MS = 20;
+/** 音量を控える間隔。 */
+export const LEVEL_MS = 20;
 
 /** RBJ のバイカッド・ローパス。間引く前の折り返し防止。ブロックをまたいで状態を保つ。 */
 export class LowPassFilter {
@@ -41,6 +42,20 @@ export class LowPassFilter {
   }
 }
 
+/** 声とみなす音量の下限。測れる音が無ければ null。 */
+export function voiceThreshold(levels: ArrayLike<number>): number | null {
+  const sorted = Float32Array.from(levels).sort();
+  let first = 0;
+  // 完全な無音は環境音の見積もりに入れない
+  while (first < sorted.length && sorted[first] <= 1e-6) first++;
+  if (first >= sorted.length) return null;
+  const floor = sorted[Math.min(first + Math.floor((sorted.length - first) * 0.1), sorted.length - 1)];
+  // 無音部が完全に 0 の録音(ノイズゲート後など)では、環境音の見積もりが声の大きさになる。
+  // 声よりはっきり小さいところまでに抑えないと、声ごと「間」に数えてしまう。
+  const loud = sorted[Math.floor(sorted.length * 0.95)];
+  return Math.max(Math.min(floor * 2, loud * 0.25), 1e-4);
+}
+
 /**
  * 話の切り替わり候補(一定以上の沈黙のあとに声が戻った位置)を拾う。
  *
@@ -55,7 +70,7 @@ export class PauseFinder {
   private count = 0;
 
   constructor(private readonly sampleRate: number) {
-    this.frameLen = Math.max(1, Math.round((sampleRate * FRAME_MS) / 1000));
+    this.frameLen = Math.max(1, Math.round((sampleRate * LEVEL_MS) / 1000));
   }
 
   push(samples: Float32Array, length: number): void {
@@ -68,19 +83,14 @@ export class PauseFinder {
     }
   }
 
+  /** 20ミリ秒ごとの音量。切り抜きの始まりと終わりを、声の切れ目に合わせるのに使う。 */
+  allLevels(): Float32Array { return Float32Array.from(this.levels); }
+
   /** 候補(秒)。多すぎると使えないので、間の長いものから maxCount 件を選ぶ。 */
   result(minSilenceSec = 0.6, maxCount = 60): number[] {
-    const sorted = Float32Array.from(this.levels).sort();
-    let first = 0;
-    // 完全な無音は環境音の見積もりに入れない
-    while (first < sorted.length && sorted[first] <= 1e-6) first++;
-    if (first >= sorted.length) return [];
-    const floor = sorted[Math.min(first + Math.floor((sorted.length - first) * 0.1), sorted.length - 1)];
-    // 無音部が完全に 0 の録音(ノイズゲート後など)では、環境音の見積もりが声の大きさになる。
-    // 声よりはっきり小さいところまでに抑えないと、声ごと「間」に数えてしまう。
-    const loud = sorted[Math.floor(sorted.length * 0.95)];
-    const threshold = Math.max(Math.min(floor * 2, loud * 0.25), 1e-4);
-    const minFrames = Math.max(1, Math.round((minSilenceSec * 1000) / FRAME_MS));
+    const threshold = voiceThreshold(this.levels);
+    if (threshold === null) return [];
+    const minFrames = Math.max(1, Math.round((minSilenceSec * 1000) / LEVEL_MS));
     const found: { at: number; silence: number }[] = [];
     let silent = 0, started = false;
     this.levels.forEach((level, i) => {

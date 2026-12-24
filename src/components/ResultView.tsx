@@ -31,7 +31,7 @@ export default function ResultView({ episode, meta, audioUrl, active, settings, 
       <audio controls preload="none" src={audioUrl} style={{ width: "100%" }} />
       <a className="dl" href={audioUrl} download={fileName}>⬇️ {episode.originalAudio ? "元の素材" : "変換済みMP3"}を保存</a>
     </section>}
-    <TranscriptSection transcript={episode.transcript} />
+    <TranscriptSection transcript={episode.transcript} durationSec={episode.durationSec} />
     {(episode.audio || !!meta.clips?.length) && <ClipStudio clips={meta.clips ?? []} source={episode.audio} episodeId={episode.id} sourceRevision={episode.sourceRevision}
       transcriptRevision={episode.transcriptRevision} transcript={episode.transcript} uploaded={episode.uploaded} durationSec={episode.durationSec} originalAudio={!!episode.originalAudio}
       fileName={fileName} settings={settings} onModelChanged={onModelChanged} onClipsFound={clips => onEdit({ clips })} />}

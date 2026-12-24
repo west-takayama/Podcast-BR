@@ -1,4 +1,5 @@
 import { getEpisode, readProductionEntry, writeProductionEntry, writeProductionSource } from "../lib/history";
+import type { UploadedAudio } from "../lib/gemini";
 import type { EpisodeAnalysis } from "../modules/editorial/analysis";
 import type { ShortsCheckpoint } from "../modules/shorts/checkpoint";
 import { createProductionAsset, type ProductionAsset } from "./productionAsset";
@@ -73,4 +74,25 @@ export const saveProductionCheckpoint = (id: string, checkpoint: ProductionCheck
 export async function readProductionCheckpoint(id: string, revision?: string) {
   const checkpoint = await readProductionEntry<ProductionCheckpoint>(checkpointKey(id));
   return revision === undefined || checkpoint?.revision === revision ? checkpoint : undefined;
+}
+
+/** AI に聴かせるために軽くした音声と、端末で測ったこと。 */
+export type PreparedAudio = { mp3: ArrayBuffer; durationSec: number; pauses: number[]; levels?: Float32Array };
+
+// 分析が終わる前に画面が閉じても、変換と送信をやり直さずに済むための控え。
+// 60分で15MBほどになるので、いま作っている1件だけを残す。
+const preparedKey = "production:prepared", sentKey = "production:sent";
+type Stage<T> = { id: string; revision: string; value: T };
+const readStage = async <T>(key: string, id: string, revision: string) => {
+  const stage = await readProductionEntry<Stage<T>>(key);
+  return stage?.id === id && stage.revision === revision ? stage.value : undefined;
+};
+export const savePreparedAudio = (id: string, revision: string, value: PreparedAudio) =>
+  writeProductionEntry(preparedKey, { id, revision, value } satisfies Stage<PreparedAudio>);
+export const saveSentAudio = (id: string, revision: string, value: UploadedAudio) =>
+  writeProductionEntry(sentKey, { id, revision, value } satisfies Stage<UploadedAudio>);
+export async function readEarlyStages(id: string, revision: string) {
+  const [prepared, sent] = await Promise.all([
+    readStage<PreparedAudio>(preparedKey, id, revision), readStage<UploadedAudio>(sentKey, id, revision)]);
+  return { prepared, sent };
 }

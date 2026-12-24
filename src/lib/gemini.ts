@@ -11,6 +11,8 @@ import { buildCopyPrompt, type EpisodeFacts, type PromptConfig } from "./prompt"
 import { formatTimecode, parseTimestamp } from "./timecode";
 import { measureStage, recordTiming, type CaptionTiming } from "./timing";
 import { withDeadline } from "./deadline";
+import { waitForConnection } from "./connection";
+import { flacFromWav } from "./audio/flac";
 
 const API_BASE = "https://generativelanguage.googleapis.com";
 
@@ -33,6 +35,8 @@ const MAX_MODEL_SWITCHES = 2;
  * この枠は 60 秒で戻るので、ここまで待てば十分。1日の上限は待っても戻らない。
  */
 const QUOTA_MAX_WAIT_MS = 70000;
+
+const DISCONNECTED = "Gemini との通信が切れました。通信環境を確認して、もう一度お試しください。送信済みの音声はそのまま使えます。";
 
 /** 1日あたりの上限か。こちらは待っても戻らないので、待たせてはいけない。 */
 function isDailyQuota(body: string): boolean {
@@ -162,6 +166,8 @@ export interface Clip {
   /** "MM:SS" */
   start: string;
   end: string;
+  /** 端末で測った声の切れ目に合わせるための、秒未満までのずれ(秒)。 */
+  trim?: { start: number; end: number };
   /** 動画の1行目に大きく出す見出し。 */
   hook: string;
   /** 選定理由。再生数の予測ではない。 */
@@ -196,7 +202,14 @@ export interface TranscriptSegment {
  * アップロード済みの音声。Gemini の Files API は48時間保持するため、
  * この間は音声を送り直さずに文章だけ作り直せる。
  */
-type AudioMime = "audio/mpeg" | "audio/wav";
+type AudioMime = "audio/mpeg" | "audio/wav" | "audio/flac";
+
+/** 字幕用の WAV は、送る直前に音を変えずに小さくする。受け付けられなかったら、以後は WAV のまま送る。 */
+let flacAccepted = true;
+function packWav(wav: ArrayBuffer): { bytes: ArrayBuffer; mimeType: AudioMime } {
+  const flac = flacAccepted ? flacFromWav(wav) : null;
+  return flac ? { bytes: flac.buffer as ArrayBuffer, mimeType: "audio/flac" } : { bytes: wav, mimeType: "audio/wav" };
+}
 
 export interface UploadedAudio {
   mimeType?: AudioMime;
@@ -204,9 +217,14 @@ export interface UploadedAudio {
   name: string;
   expiresAt: number;
   bytes: number;
+  /** 送り終えたが、使える状態になったかをまだ確かめていない。送り直さずに確認から続ける。 */
+  pending?: true;
 }
 
-/** 送信がこの時間まったく進まなければ、切れたものとして止める。 */
+/** 送った音声が Gemini 側に無い(期限切れ・キーの変更など)。端末の音声から送り直せば直る。 */
+export class AudioUnavailableError extends Error {}
+
+/** 送信がこの時間まったくこの時間まったく進まなければ、切れたものとして止める。 */
 const UPLOAD_STALL_MS = 90_000;
 
 /** 返事を待つ上限。長い音声ほど読むのに時間がかかるので、30秒ぶんにつき1秒足す(60分で4分)。 */
@@ -293,19 +311,30 @@ async function uploadFile(
       mimeType,
     ), signal);
 
-  // 移動中は回線が一瞬切れる。送信は無料なので、一度だけ自動で送り直す
-  let { status, text } = await send().catch(async (error) => {
-    if (!(error instanceof UploadDisconnected)) throw error;
-    onStatus?.("通信が切れました。3秒待って送信し直します…");
-    await measureStage("retry-wait", () => sleep(3000, signal));
-    return send();
-  });
+  // 移動中は回線が切れる。送信は無料枠を使わないので、つながるのを待って自動で送り直す。
+  // まったく進まないまま止まったときは、つながって見えても通っていないことがあるので1回だけにする
+  const sendThroughDrops = async () => {
+    for (let drops = 0, stalls = 0; ;) {
+      try { return await send(); } catch (error) {
+        const stalled = error instanceof DOMException && error.name === "TimeoutError";
+        if (!stalled && !(error instanceof UploadDisconnected)) throw error;
+        if (stalled ? ++stalls > 1 : ++drops > RETRY_WAIT_MS.length) throw error;
+        onStatus?.(`${stalled ? "送信が止まりました" : "通信が切れました"}。つながるのを待って、自動で送り直します…`);
+        await measureStage("retry-wait", async () => {
+          await sleep(RETRY_WAIT_MS[Math.max(0, drops - 1)], signal);
+          await waitForConnection(signal);
+        });
+        onStatus?.("音声を送り直しています…");
+      }
+    }
+  };
+  let { status, text } = await sendThroughDrops();
   // 送信も混雑で弾かれることがある。数十MB を捨てずに待って投げ直す
   for (let i = 0; i < RETRY_WAIT_MS.length && TRANSIENT_STATUS.includes(status); i++) {
     const sec = Math.round(RETRY_WAIT_MS[i] / 1000);
     onStatus?.(`Gemini が混雑しています。${sec}秒待って送信し直します(${i + 1}/${RETRY_WAIT_MS.length})…`);
     await measureStage("retry-wait", () => sleep(RETRY_WAIT_MS[i], signal));
-    ({ status, text } = await send());
+    ({ status, text } = await sendThroughDrops());
   }
 
   // 送信も1分あたりの上限に当たることがある。数十MB を上限ひとつで捨てない
@@ -315,7 +344,7 @@ async function uploadFile(
       (left) => onStatus?.(`無料枠の1分あたりの上限です。${left}秒待って送信し直します…`),
       signal,
     ));
-    ({ status, text } = await send());
+    ({ status, text } = await sendThroughDrops());
   }
 
   if (status < 200 || status >= 300) {
@@ -343,19 +372,40 @@ async function uploadFile(
   return file;
 }
 
+/**
+ * 送った音声が使える状態になるまで待つ。
+ *
+ * 確認は小さな問い合わせで、長い音声では何十回も続く。1回つまずいただけで失敗にすると、
+ * 送り終えた音声まで送り直しになるので、続けて何度も失敗したときだけあきらめる。
+ */
 async function waitUntilActive(
   apiKey: string,
   fileName: string,
   signal?: AbortSignal,
   episodeId?: string,
 ): Promise<string> {
+  let misses = 0;
   for (let i = 0; i < 90; i++) {
-    const res = await geminiFetch({ purpose: "activation", episodeId }, `${API_BASE}/v1beta/${fileName}?key=${apiKey}`, { signal });
-    if (!res.ok) throw new Error(`ファイル状態の確認に失敗しました (${res.status})`);
-    const info = await res.json();
-    if (info.state === "ACTIVE") return info.uri as string;
-    if (info.state === "FAILED") throw new Error("Gemini側での音声処理に失敗しました");
-    await sleep(2000, signal);
+    let res: Response | undefined;
+    try {
+      res = await geminiFetch({ purpose: "activation", episodeId, timeoutMs: 20_000 }, `${API_BASE}/v1beta/${fileName}?key=${apiKey}`, { signal });
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (error instanceof BudgetError || ++misses > 5) throw error;
+      await waitForConnection(signal);
+    }
+    if (res?.ok) {
+      misses = 0;
+      const info = await res.json();
+      if (info.state === "ACTIVE") return info.uri as string;
+      if (info.state === "FAILED") throw new Error("Gemini側での音声処理に失敗しました");
+    } else if (res) {
+      if (res.status === 403 || res.status === 404) throw new AudioUnavailableError("送った音声が見つかりませんでした。");
+      if ((res.status !== 429 && !TRANSIENT_STATUS.includes(res.status)) || ++misses > 5) {
+        throw new Error(`ファイル状態の確認に失敗しました (${res.status})`);
+      }
+    }
+    await sleep(2000 * Math.max(1, misses), signal);
   }
   throw new Error("音声処理がタイムアウトしました");
 }
@@ -483,18 +533,25 @@ export async function uploadEpisodeAudio(
   signal?: AbortSignal,
   mimeType: AudioMime = "audio/mpeg",
   episodeId?: string,
+  /** sent: 前に送り終えた音声。確認から続ける。onSent: 送り終えた時点で知らせる(控えておけば送り直しが要らない)。 */
+  resume: { sent?: UploadedAudio; onSent?: (audio: UploadedAudio) => void } = {},
 ): Promise<UploadedAudio> {
   if (!apiKey.trim() || !bytes.byteLength) throw new Error("APIキーと空でない音声を確認してください。");
+  const activate = async ({ pending: _pending, ...audio }: UploadedAudio): Promise<UploadedAudio> => {
+    onStatus("音声を解析待ち…");
+    return { ...audio, uri: await measureStage("activation", () => waitUntilActive(apiKey, audio.name, signal, episodeId)) };
+  };
+  if (resume.sent && resume.sent.expiresAt > Date.now()) {
+    try { return await activate(resume.sent); } catch (error) { if (!(error instanceof AudioUnavailableError)) throw error; }
+  }
+  if (mimeType === "audio/wav") ({ bytes, mimeType } = packWav(bytes));
   onStatus("音声をアップロード中…");
   const file = await measureStage("upload", () => uploadFile(apiKey, bytes, onProgress, signal, onStatus, mimeType, episodeId));
-
-  let uri = file.uri;
-  if (file.state !== "ACTIVE") {
-    onStatus("音声を解析待ち…");
-    uri = await measureStage("activation", () => waitUntilActive(apiKey, file.name, signal, episodeId));
-  }
   // Files API の保持期間は48時間。この間は送り直さずに作り直せる
-  return { uri, name: file.name, expiresAt: Date.now() + 48 * 3600 * 1000, bytes: bytes.byteLength, ...(mimeType === "audio/wav" ? { mimeType } : {}) };
+  const audio: UploadedAudio = { uri: file.uri, name: file.name, expiresAt: Date.now() + 48 * 3600 * 1000, bytes: bytes.byteLength, ...(mimeType === "audio/mpeg" ? {} : { mimeType }) };
+  if (file.state === "ACTIVE") return audio;
+  resume.onSent?.({ ...audio, pending: true });
+  return activate(audio);
 }
 
 /**
@@ -822,9 +879,11 @@ export async function transcribeRange(opts: {
     let activeModel = splitDrafts?.model ?? model;
     let structured = splitDrafts?.structured ?? true;
     let attempt = 0;
-    const partFor = (source: typeof audio) => "wav" in source
-      ? { inline_data: { mime_type: "audio/wav", data: encodeCaptionAudio(source.wav) } }
-      : { file_data: { mime_type: source.mimeType ?? "audio/mpeg", file_uri: source.uri } };
+    const partFor = (source: typeof audio) => {
+      if (!("wav" in source)) return { file_data: { mime_type: source.mimeType ?? "audio/mpeg", file_uri: source.uri } };
+      const packed = packWav(source.wav);
+      return { inline_data: { mime_type: packed.mimeType, data: encodeCaptionAudio(packed.bytes) } };
+    };
 
     const generate = async (part: ReturnType<typeof partFor>, length: number): Promise<CaptionCue[]> => {
       const request = ++attempt;
@@ -865,6 +924,11 @@ ${glossary?.trim() ? `音声と一致するときだけ使う表記: ${glossary.
         if (!res.ok) {
           const unsupported = res.status === 400 && /response[_ ]?(?:json[_ ]?schema|mime[_ ]?type)|structured output/i.test(body)
             && /not supported|unsupported|unknown (?:name|field)/i.test(body);
+          const mime = part.inline_data?.mime_type ?? part.file_data?.mime_type;
+          if (res.status === 400 && mime === "audio/flac" && /mime[ _]?type|flac|audio format/i.test(body) && !/response[_ ]?mime/i.test(body)) {
+            flacAccepted = false;
+            throw new CaptionRequestError("audio-format", "字幕用の音声の形式が受け付けられませんでした。もう一度お試しください。");
+          }
           if (unsupported) throw new CaptionRequestError("unsupported", "選んだモデルは字幕の構造化出力に対応していません。");
           if (res.status === 429) {
             if (isDailyQuota(body)) throw new CaptionRequestError("daily-quota", "Geminiの1日あたりの利用上限です（429）。枠が戻ってから再試行してください。");
@@ -932,7 +996,7 @@ ${glossary?.trim() ? `音声と一致するときだけ使う表記: ${glossary.
     };
 
     if (splitDrafts?.model) return split();
-    const part = partFor(audio);
+    let part = partFor(audio);
     for (let index = 0; ; index++) {
       try { return await generate(part, durationMs); }
       catch (error) {
@@ -945,6 +1009,10 @@ ${glossary?.trim() ? `音声と一致するときだけ使う表記: ${glossary.
           continue;
         }
         if (!(error instanceof CaptionRequestError)) throw error;
+        if (error.issue === "audio-format" && ("wav" in audio || getWav)) {
+          part = partFor({ wav: "wav" in audio ? audio.wav : await getWav!() });
+          continue;
+        }
         if (error.issue === "unsupported") {
           structured = false;
           continue;
@@ -968,7 +1036,7 @@ class CaptionRequestError extends Error {
 }
 
 export function isAudioUsable(audio: UploadedAudio | null | undefined): boolean {
-  return !!audio && audio.expiresAt > Date.now();
+  return !!audio && !audio.pending && audio.expiresAt > Date.now();
 }
 
 /**
@@ -989,7 +1057,7 @@ async function callWithModelFallback(
   const operationId = budget.operationId ?? crypto.randomUUID();
   const serialized = JSON.stringify(body);
   let attempt = 0;
-  const call = (id: string) => {
+  const callOnce = (id: string) => {
     ++attempt;
     return measureStage("generation-request", () => geminiFetch({ ...budget, purpose, model: id, attempt, operationId }, `${API_BASE}/v1beta/models/${id}:generateContent?key=${apiKey}`, {
       method: "POST",
@@ -997,6 +1065,21 @@ async function callWithModelFallback(
       headers: { "Content-Type": "application/json" },
       body: serialized,
     }), attempt);
+  };
+  // 長い音声では返事まで数分かかり、その間に画面を離れると通信が切れる。つながってから一度だけ頼み直す。
+  // 有料の設定では、前の要求に課金されたかが分からないので、自動では繰り返さない
+  let reconnected = false;
+  const call = async (id: string) => {
+    try { return await callOnce(id); } catch (error) {
+      signal?.throwIfAborted();
+      if (!(error instanceof TypeError)) throw error;
+      if (reconnected || await isPaidGeminiConfigured()) throw new Error(DISCONNECTED);
+      reconnected = true;
+      onStatus("返事を待つ間に通信が切れました。つながるのを待って、もう一度頼みます…");
+      await measureStage("retry-wait", async () => { await sleep(RETRY_WAIT_MS[0], signal); await waitForConnection(signal); });
+      onStatus("もう一度頼んでいます…");
+      return callOnce(id).catch(again => { throw again instanceof TypeError ? new Error(DISCONNECTED) : again; });
+    }
   };
 
   // 混雑は**モデルごとに**起きる。同じモデルを待ち続けるより、空いている
@@ -1180,7 +1263,7 @@ function throwForStatus(status: number, body: string, what: string, apiKey?: str
     // 決めつけると、キーの設定を直せば済む人が音声を上げ直し続けることになる。
     // 音声の話をしているときだけそう言い、それ以外は Google の説明をそのまま渡す
     const aboutFile = /\bfiles?\//i.test(body) || /\bFile\b/.test(body);
-    throw new Error(
+    throw new (aboutFile ? AudioUnavailableError : Error)(
       aboutFile
         ? "送った音声にアクセスできませんでした。保持期限(48時間)が切れている可能性があります。" +
           "元の音声を選び直して送信してください。"
@@ -1231,23 +1314,66 @@ export interface TranscriptOptions {
   audio: UploadedAudio;
   /** 話者の呼び名。分かっていれば渡すと「Aさん」より具体的になる。 */
   speakers?: string;
+  /** 前に途中まで作ったもの。続きだけを頼む。 */
+  resume?: TranscriptSegment[];
+  /** 返事が切れたとき、そこまでを渡す。控えておけば、次は続きから始められる。 */
+  onPartial?: (segments: TranscriptSegment[]) => void | Promise<void>;
   onStatus: (status: string) => void;
   onModelChanged?: (model: string) => void;
   signal?: AbortSignal;
+}
+
+/** 1回の返事に収まらない長い回を、何回まで続けて頼むか。 */
+const MAX_TRANSCRIPT_PARTS = 6;
+
+const lastOf = <T,>(list: T[] | null | undefined): T | undefined => list?.[list.length - 1];
+const segmentSec = (segment?: TranscriptSegment) => segment ? toSeconds(segment.time) : null;
+
+/** 書き起こしが録音の終わりよりずっと手前で止まっていれば、その位置(秒)。最後まであれば null。 */
+export function transcriptStopsAt(segments: TranscriptSegment[] | null | undefined, durationSec?: number): number | null {
+  const last = segmentSec(lastOf(segments));
+  return last !== null && durationSec && durationSec - last > 180 ? last : null;
 }
 
 /**
  * 全文書き起こし。メタデータとは別の呼び出しにしている。
  * 1回のレスポンスに詰め込むと出力上限に当たって全体が壊れるため、
  * また書き起こしは必要なときだけ作れば無料枠を節約できるため。
+ *
+ * 長い回は、それでも1回の返事に収まらないことがある。切れた所までは正しく読めているので、
+ * 捨てずに控え、最後の発言から続きを頼む。1回で収まる回の呼び出しは1回のまま。
  */
 export async function generateTranscript(opts: TranscriptOptions): Promise<TranscriptSegment[]> {
-  const { apiKey, model, audio, speakers, onStatus, onModelChanged, signal } = opts;
-  if (!isAudioUsable(audio)) {
+  if (!isAudioUsable(opts.audio)) {
     throw new Error("音声の保持期限(48時間)が切れています。もう一度アップロードしてください。");
   }
+  let done = opts.resume ?? [];
+  for (let part = 0; part < MAX_TRANSCRIPT_PARTS; part++) {
+    const from = segmentSec(lastOf(done));
+    const { segments, cut } = await transcribePart(opts, from === null ? [] : done);
+    if (from === null) done = segments;
+    else {
+      // 最後の発言から聴き直してもらうので、重なる1件を入れ替える。前の部分を繰り返して返してきたものは捨てる
+      const next = segments.filter(segment => (segmentSec(segment) ?? -1) >= from);
+      if (!next.length || (segmentSec(lastOf(next)) ?? from) <= from) {
+        if (!cut) return done;
+        break;
+      }
+      done = [...done.slice(0, -1), ...next];
+    }
+    if (!cut) return done;
+    await opts.onPartial?.(done);
+    if (segmentSec(lastOf(done)) === null) break;
+  }
+  const last = segmentSec(lastOf(done));
+  throw new Error(`書き起こしが長く、${last === null ? "途中" : formatTimecode(last)}までで止まりました。そこまでは保存してあります。続きから作り直せます。`);
+}
 
-  onStatus("書き起こし中…");
+async function transcribePart(opts: TranscriptOptions, before: TranscriptSegment[]): Promise<{ segments: TranscriptSegment[]; cut: boolean }> {
+  const { apiKey, model, audio, speakers, onStatus, onModelChanged, signal } = opts;
+  const last = lastOf(before);
+  const names = [...new Set(before.map(segment => segment.speaker).filter(Boolean))];
+  onStatus(last ? `書き起こし中…(${last.time} から続き)` : "書き起こし中…");
   const prompt = `添付の音声を日本語で書き起こしてください。
 
 要件:
@@ -1257,7 +1383,9 @@ export async function generateTranscript(opts: TranscriptOptions): Promise<Trans
 - 話者が1人の場合、speaker は空文字にする。
 - 「えー」「あのー」などのつなぎ言葉は省いて読みやすくする。ただし発言の意味は変えない。
 - 聞き取れない箇所は「(聞き取り不明)」とする。推測で埋めない。
-
+${last ? `- **${last.time} に始まる発言から、音声の最後まで**を書き起こす。それより前は含めない。time は音声全体の先頭から数えた時刻のまま。
+- 前の部分の続きなので、話者の呼び名を揃える${names.length ? `: ${names.join("、")}` : ""}。直前の発言(参照データ): ${JSON.stringify(before.slice(-3))}
+` : ""}
 次の構造の JSON のみを出力する:
 {"segments": [{"time": string, "speaker": string, "text": string}]}`;
 
@@ -1296,8 +1424,10 @@ export async function generateTranscript(opts: TranscriptOptions): Promise<Trans
         speaker: typeof s.speaker === "string" ? s.speaker : "",
         text: (s.text as string).trim(),
       }));
-    if (cleaned.length === 0) throw new Error("書き起こしが得られませんでした。");
-    return cleaned;
+    if (cleaned.length === 0 && !last) throw new Error("書き起こしが得られませんでした。");
+    // 途中で切れた返事も、読める所までは拾えてしまう。完成と取り違えないよう、切れたことを伝える
+    const first = text.indexOf("{");
+    return { segments: cleaned, cut: finishReason === "MAX_TOKENS" || (first >= 0 && scanJson(text, first).end < 0) };
   });
 }
 

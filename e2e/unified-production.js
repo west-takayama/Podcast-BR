@@ -115,12 +115,12 @@ const port = process.argv[2] || 4218;
         }
         assert.equal(uploads.length, 3, "one source upload + one per distinct caption range");
         for (const upload of uploads.slice(1)) {
-          assert.equal(upload.mime, "audio/wav");
-          assert.equal(upload.bytes.toString("ascii", 0, 4), "RIFF");
-          assert.equal(upload.bytes.readUInt32LE(24), 16000);
+          assert.equal(upload.mime, "audio/flac", "caption audio is sent losslessly compressed");
+          assert.equal(upload.bytes.toString("ascii", 0, 4), "fLaC");
+          assert.equal(upload.bytes.readUIntBE(18, 3) >> 4, 16000);
         }
         for (const parts of log.of("captions").map(g => g.parts)) {
-          assert.equal(parts[0].file_data.mime_type, "audio/wav");
+          assert.equal(parts[0].file_data.mime_type, "audio/flac");
         }
         assert.equal(log.of("copy").length, 1);
         const copy = log.of("copy")[0].parts;
