@@ -64,6 +64,7 @@ import { listModels, pickDefaultModel, type ModelInfo } from "../lib/gemini";
 
 const BudgetPanel = lazy(() => import("../modules/budget/BudgetPanel"));
 const ReliabilityDiagnostics = lazy(() => import("./ReliabilityDiagnostics"));
+const LeftoverVideos = lazy(() => import("./LeftoverVideos"));
 const TimingDiagnostics = lazy(() => import("./TimingDiagnostics"));
 
 interface Props {
@@ -328,6 +329,7 @@ export default function SettingsPanel({ settings, onChange, onClose, checkModels
         {opened.budget && <Suspense fallback={<p className="muted">読み込み中…</p>}><BudgetPanel /></Suspense>}
       </details>
       <LegacyData />
+      <Suspense fallback={null}><LeftoverVideos /></Suspense>
       <Suspense fallback={null}><ReliabilityDiagnostics /><TimingDiagnostics /></Suspense>
       <ErrorLog />
 

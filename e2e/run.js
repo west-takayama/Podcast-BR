@@ -29,6 +29,7 @@ const BUILT = [
   "backup-audit",       // 控えの書き出しと読み込み
   "clip-align",         // 切り抜きが頼んだ場所か
   "reliability",        // 失敗の内訳が台帳から読めるか
+  "leftover-videos",    // 前の制作の動画の整理。選んだ動画だけが消えるか
   "migration",          // 公開版 → 新版 → 公開版
 ];
 /** 開発サーバー越しに部品を直接呼ぶもの */

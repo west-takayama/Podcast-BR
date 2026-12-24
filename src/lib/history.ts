@@ -155,6 +155,29 @@ export function writeProductionSource(id: string, file: File, activeKey: string,
   });
 }
 
+export const productionKeys = () => tx<IDBValidKey[]>("readonly",
+  (store) => store.getAllKeys(IDBKeyRange.bound("production:", "production:\uffff")), ASSET_STORE);
+
+/**
+ * guard と対象を**同じ処理の中で読み直してから**書き換える。別のタブが先に書いても、古い判断で上書きしない。
+ * update が undefined を返した対象は、そのまま残す。
+ */
+export function updateProductionEntries(ids: string[], guard: string, update: (value: unknown, guard: unknown, id: string) => unknown) {
+  return writeStores(ASSET_STORE, transaction => {
+    const store = transaction.objectStore(ASSET_STORE);
+    const head = store.get(guard);
+    head.onsuccess = () => {
+      for (const id of ids) {
+        const row = store.get(id);
+        row.onsuccess = () => {
+          const next = row.result && update(row.result.value, head.result?.value, id);
+          if (next !== undefined) store.put({ id, value: next });
+        };
+      }
+    };
+  });
+}
+
 export async function saveEpisode(record: EpisodeRecord, stagedAudioKey?: string): Promise<void> {
   const row = { updatedAt: Date.now(), ...record };
   if (stagedAudioKey) {

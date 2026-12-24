@@ -18,11 +18,11 @@ export type ProductionCheckpoint = {
 
 export const originalKey = (id: string) => `production:${id}:original`;
 export const editedKey = (id: string) => `production:${id}:edited`;
-const activeKey = "production:current";
-const checkpointKey = (id: string) => `production:${id}:checkpoint`;
+export const activeKey = "production:current";
+export const checkpointKey = (id: string) => `production:${id}:checkpoint`;
 
 type AssetReference = Omit<ProductionAsset, "file"> & Pick<File, "name" | "type" | "lastModified">;
-type SessionReference = { id: string; original?: AssetReference; edited?: AssetReference };
+export type SessionReference = { id: string; original?: AssetReference; edited?: AssetReference };
 
 function reference({ file, ...asset }: ProductionAsset): AssetReference {
   return { ...asset, name: file.name, type: file.type, lastModified: file.lastModified };
