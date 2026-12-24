@@ -2,7 +2,6 @@
 // 戻すのは、この試験だけの読み取り処理と、あれば ffmpeg(他人の実装)の両方。
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
 import { encodeFlac, flacFromWav } from "../src/lib/audio/flac";
 
 function decode(flac: Uint8Array): Int16Array {
@@ -47,8 +46,11 @@ const cases: Record<string, Int16Array> = {
   "1サンプル": make(1, () => -5), "3サンプル": make(3, i => i * 100), "区切りちょうど": make(8192, i => i % 300), "区切り+1": make(8193, i => i % 300),
   "130区切り": make(4096 * 130 + 7, i => Math.sin(i / 9) * 3000),
 };
-const wav = readFileSync(new URL("../e2e/speechlike.wav", import.meta.url));
-cases["声に似せた音"] = new Int16Array(wav.buffer.slice(wav.byteOffset + 44, wav.byteOffset + wav.byteLength - (wav.byteLength % 2)));
+// 高さと強さが揺れる倍音に、息の雑音と間を入れる。ファイルは読まない(CI には手元の素材が無い)
+cases["声に似せた音"] = make(16_000 * 18, i => {
+  const t = i / 16_000, talking = t % 1.7 < 1.35 ? Math.sin(Math.PI * (t % 0.22) / 0.22) : 0, pitch = 2 * Math.PI * (130 * t + 6 * Math.sin(t * 2.1));
+  return talking * (Math.sin(pitch) * 5000 + Math.sin(pitch * 2) * 2600 + Math.sin(pitch * 5) * 900) + (random() - 0.5) * 60;
+});
 for (const [name, samples] of Object.entries(cases)) {
   const flac = encodeFlac(samples, 16_000);
   assert.ok(same(decode(flac), samples), `${name}: 元に戻らない`);
