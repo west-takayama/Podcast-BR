@@ -77,3 +77,39 @@
   - 途中失敗のあと、TXTを読み直してハッシュを計算し、納品日時を保つこと
   - 照合結果が「投稿可」になること
   - TXTを改変、JSONを外す、IDを変えると、投稿対象外になること
+
+## 付録. 受け取り側のための項目表
+
+A05-STUDIO-QUALITY-05 で追加。いまのコード（`src/lib/shortDelivery.ts`・`src/lib/driveSave.ts`）が書く内容をまとめたもので、上の仕様は変えていない。
+
+1つのショートにつき、同じフォルダに3点を置く。名前は `<candidateId 先頭12桁>-<versionId 先頭12桁>-<題名>`（題名は50文字まで、ファイル名に使えない文字は `_`）。**保存の順は MP4 → TXT → JSON。**
+
+| 項目 | 中身 | 読むときの注意 |
+| --- | --- | --- |
+| `schemaVersion` | `2` | — |
+| `status` / `approval.state` | `approved_for_posting` / `approved` | 公開承認の意味（A00-DEC-20261213-02）。候補としての保存は `pending_owner_approval` |
+| `candidateId` | 64桁。素材の SHA-256 と区間から計算 | 作品を見分ける値。照合には全桁を使う |
+| `versionId` | 64桁。動画・題名・投稿文・元の回から計算 | 投稿文だけを直しても変わる |
+| `videoSha256`、`delivery.videoSha256` | MP4 の SHA-256 | 2つは同じ値 |
+| `delivery.text.sha256` | Drive にある TXT の SHA-256 | — |
+| `video.driveFileId`、`delivery.text.driveFileId`、`delivery.folderId` | Drive の ID | 名前ではなく ID で探す |
+| `delivery.deliveredAt` | 世界標準時（末尾が `Z`） | 日本時間ではない |
+| `title`・`description`・`hashtags` | 投稿文 | 全媒体で共通。媒体ごとの文は無い |
+| `parent.episodeId`・`title`・`number` | 元の回。`episodeId` は端末の中の ID | 元の回を付けないショートには無い |
+| `source.rssGuid` | 番組 RSS の GUID | 分からないときは `null` |
+| `range`、`source.start`・`end` | 元の素材の中の位置 | — |
+| `videoSpec` | 長さ・大きさ・fps・形式。書き出した MP4 を読んで確かめた値 | 720×1280 または 1080×1920、30fps、H.264、AAC 以外は納品できない |
+| `rightsReview`、`audience` | すべて `null` | **未確認の印。投稿の前に、受け取り側で確認する** |
+
+STUDIO が渡さないもの: 投稿先、アカウント、投稿日時、納品した人の名前、サムネイル画像。
+
+STUDIO が止めるもの: 同じ `candidateId` の別の版、同じ MP4 の投稿文違い、形式が合わない動画。
+
+**STUDIO では止められないので、受け取り側で確かめるもの:**
+
+- 始まりや終わりが少しだけ違う、同じ場面のショート。`parent.episodeId` が同じで `range` が重なるものは、人が見る
+- 音声を書き出し直した後の、同じ場面のショート。`candidateId` が変わる
+- 2台の端末から同時に納品した組。2章の手順4のとおり、`deliveredAt` が最も早い1組を使う
+- 旧方式の手順や手作業で投稿した動画との重複
+
+`source.rssGuid` に加えて共通の ID を足すとき、`schemaVersion` は2のまま、項目を足すだけにする案を出している（決定待ち）。受け取り側が知らない項目を断る作りなら、受け取り側の対応を先に行う。
